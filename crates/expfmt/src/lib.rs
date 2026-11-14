@@ -27,5 +27,7 @@ pub(crate) mod parse;
 #[cfg(feature = "__bench")]
 #[doc(hidden)]
 pub mod __bench {
+    #[cfg(feature = "dto")]
+    pub use crate::parse::ProtobufParser;
     pub use crate::parse::{Entry, LabelsBuffer, OpenMetrics2Parser, OpenMetricsParser, Parser};
 }
