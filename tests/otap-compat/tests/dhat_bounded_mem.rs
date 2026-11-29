@@ -524,7 +524,10 @@ fn local_set_non_send_repeated_scrapes_keep_bounded_memory() {
                         DecodeStep::Done => break,
                     }
                 }
-                assert!(pending > 0, "protobuf scrape never yielded at iteration {i}");
+                assert!(
+                    pending > 0,
+                    "protobuf scrape never yielded at iteration {i}"
+                );
 
                 let dec_mem = proto_decoder.borrow().retained_memory_bytes();
                 let live_heap = dhat::HeapStats::get().curr_bytes;
