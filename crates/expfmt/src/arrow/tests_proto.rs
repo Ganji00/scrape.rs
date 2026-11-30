@@ -1651,26 +1651,56 @@ fn exemplar_label_errors_match_the_text_decoder() {
 
 #[test]
 fn exemplars_keep_invalid_ids_as_attributes_and_inherit_the_timestamp() {
-    let input = counter_with_exemplar(&[("span_id", "zz"), ("trace_id", "0102")], None);
+    // The second exemplar lists its keys in reverse, so only its attributes are sorted.
+    let metrics = [
+        ("1", [("span_id", "zz"), ("trace_id", "0102")]),
+        ("2", [("trace_id", "0304"), ("span_id", "yy")]),
+    ]
+    .map(|(series, pairs)| {
+        let mut metric = counter(&[("i", series)], 1.0, 0);
+        metric.counter.as_mut().unwrap().exemplar = Some(dto::Exemplar {
+            label: labels(&pairs),
+            value: 1.0,
+            timestamp: None,
+        });
+        metric
+    });
+    let input = encode(&[family(
+        "c_total",
+        "",
+        dto::MetricType::Counter,
+        metrics.to_vec(),
+    )]);
     let opts = DecodeOptions::default().with_timestamp_ms(1_800_000_000_000);
     let records = decode(&input, &opts).unwrap();
 
     let exemplars = records.number_dp_exemplars().unwrap();
     assert_eq!(
         timestamps(exemplars, "time_unix_nano"),
-        [Some(1_800_000_000_000_000_000)]
+        [Some(1_800_000_000_000_000_000); 2]
     );
     for column in ["span_id", "trace_id"] {
         assert!(
             exemplars
                 .column_by_name(column)
-                .is_none_or(|ids| ids.is_null(0)),
+                .is_none_or(|ids| ids.null_count() == 2),
             "{column}"
         );
     }
     let attrs = records.number_dp_exemplar_attrs().unwrap();
-    assert_eq!(strings(attrs, "key"), ["span_id", "trace_id"]);
-    assert_eq!(strings(attrs, "str"), ["zz", "0102"]);
+    assert_eq!(
+        attrs
+            .column_by_name("parent_id")
+            .unwrap()
+            .as_primitive::<UInt32Type>()
+            .values(),
+        &[0, 0, 1, 1]
+    );
+    assert_eq!(
+        strings(attrs, "key"),
+        ["span_id", "trace_id", "span_id", "trace_id"]
+    );
+    assert_eq!(strings(attrs, "str"), ["zz", "0102", "yy", "0304"]);
 }
 
 #[test]

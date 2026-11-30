@@ -758,15 +758,27 @@ mod tests {
 
     #[test]
     fn push_custom_buckets_rejects_zero_and_negative_buckets() {
-        let mut h = nhcb(1, 1.0, vec![span(0, 1)], vec![1]);
-        h.zero_count = 1;
-        h.count = 2;
-        assert!(push(&mut HistogramDpTable::default(), &h).is_err());
-
-        let mut h = nhcb(2, 1.0, vec![span(0, 1)], vec![1]);
-        h.negative_spans = vec![span(0, 1)];
-        h.negative_buckets = vec![1];
-        assert!(push(&mut HistogramDpTable::default(), &h).is_err());
+        // The count matches the positive buckets, so only the custom bucket checks fail.
+        let mut zero_count = nhcb(1, 1.0, vec![span(0, 1)], vec![1]);
+        zero_count.zero_count = 1;
+        let mut zero_threshold = nhcb(1, 1.0, vec![span(0, 1)], vec![1]);
+        zero_threshold.zero_threshold = 0.5;
+        let mut negative_spans = nhcb(1, 1.0, vec![span(0, 1)], vec![1]);
+        negative_spans.negative_spans = vec![span(0, 1)];
+        negative_spans.negative_buckets = vec![1];
+        let mut negative_buckets = nhcb(1, 1.0, vec![span(0, 1)], vec![1]);
+        negative_buckets.negative_buckets = vec![1];
+        for (h, reason) in [
+            (zero_count, "must have zero count of 0"),
+            (zero_threshold, "must have zero threshold of 0"),
+            (negative_spans, "must not have negative spans"),
+            (negative_buckets, "must not have negative buckets"),
+        ] {
+            let err = push(&mut HistogramDpTable::default(), &h)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(reason), "{err}");
+        }
     }
 
     #[test]
@@ -890,6 +902,13 @@ mod tests {
 
         let h = exponential(0, vec![span(0, 1), span(-2, 1)], vec![3, 0]);
         assert!(push_exp(&mut ExpHistogramDpTable::default(), &h).is_err());
+
+        // A stale point writes no buckets but still checks them.
+        let mut h = exponential(0, vec![span(0, 1)], vec![3]);
+        h.sum = STALE_NAN;
+        h.positive_buckets = vec![-1];
+        let err = push_exp(&mut ExpHistogramDpTable::default(), &h).unwrap_err();
+        assert!(err.to_string().contains("negative"), "{err}");
     }
 
     #[test]
