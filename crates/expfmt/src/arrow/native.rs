@@ -744,6 +744,16 @@ mod tests {
 
         let h = nhcb(6, f64::NAN, vec![span(0, 1)], vec![5]);
         push(&mut HistogramDpTable::default(), &h).unwrap();
+
+        // With a NaN sum, more observations in the buckets than the count still fail, also
+        // for a stale point.
+        for sum in [f64::NAN, STALE_NAN] {
+            let h = nhcb(4, sum, vec![span(0, 1)], vec![5]);
+            let err = push(&mut HistogramDpTable::default(), &h)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("should be at least"), "{err}");
+        }
     }
 
     #[test]
@@ -1015,6 +1025,11 @@ mod tests {
         assert!(err.contains("offset is negative"), "{err}");
         let err = check(&float(vec![span(0, 1)], vec![-1.0])).unwrap_err();
         assert!(err.contains("count is negative"), "{err}");
+        let mut h = float(vec![span(0, 1)], vec![1.0]);
+        h.negative_spans = vec![span(0, 1)];
+        h.negative_buckets = vec![-1.0];
+        let err = check(&h).unwrap_err();
+        assert!(err.starts_with("negative side:"), "{err}");
         let mut h = float(vec![], vec![]);
         h.custom_values = vec![1.0];
         assert!(check(&h).unwrap_err().contains("custom bounds"));
@@ -1035,5 +1050,11 @@ mod tests {
             ..Histogram::default()
         };
         assert!(NativeView::new(HistogramRef::Float(&h)).is_err());
+        let h = Histogram::<f64, f64> {
+            zero_count: -1.0,
+            ..Histogram::default()
+        };
+        let err = NativeView::new(HistogramRef::Float(&h)).err().unwrap();
+        assert!(err.contains("negative zero count"), "{err}");
     }
 }

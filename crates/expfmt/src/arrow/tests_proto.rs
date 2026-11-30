@@ -168,8 +168,9 @@ fn scalars_labels_exemplars_and_timestamps() {
         value: 0.25,
         timestamp: Some(timestamp(1_700_000_000_100)),
     });
-    // A zero start timestamp is unset, like in Go. An empty label value drops the label.
-    let mut other = counter(&[("path", "/b"), ("code", "")], 7.0, 0);
+    // A zero start timestamp is unset, like in Go. An empty label value drops the label, and
+    // labels out of interned order are sorted.
+    let mut other = counter(&[("code", "404"), ("path", "/b"), ("unused", "")], 7.0, 0);
     other.counter.as_mut().unwrap().start_timestamp = Some(timestamp(0));
 
     let input = encode(&[
@@ -222,8 +223,11 @@ fn scalars_labels_exemplars_and_timestamps() {
     // Protobuf label values are taken as they are, without text unescaping. Attributes are
     // sorted by interned key ID, like the text decoder does.
     let attrs = records.number_dp_attrs().unwrap();
-    assert_eq!(strings(attrs, "key"), ["path", "code", "path", "room"]);
-    assert_eq!(strings(attrs, "str"), ["/a", "200", "/b", "a\\b\"c"]);
+    assert_eq!(
+        strings(attrs, "key"),
+        ["path", "code", "path", "code", "room"]
+    );
+    assert_eq!(strings(attrs, "str"), ["/a", "200", "/b", "404", "a\\b\"c"]);
 
     let exemplars = records.number_dp_exemplars().unwrap();
     assert_eq!(f64s(exemplars, "double_value"), [0.25]);
@@ -485,6 +489,7 @@ fn label_errors_match_the_text_decoder() {
         &[("__name__", "x")][..],
         &[("__name__", "")][..],
         &[("a", "1"), ("a", "2")][..],
+        &[("a", "1"), ("b", "1"), ("a", "2")][..],
         &[("a", ""), ("a", "2")][..],
         &[("a", ""), ("b", "1"), ("a", "2")][..],
     ] {
@@ -758,8 +763,18 @@ fn summary_metric(pairs: &[(&str, &str)], sum: f64, quantile_value: f64) -> dto:
 
 #[test]
 fn stale_markers_set_the_no_recorded_value_flag() {
+    let exemplar = Some(dto::Exemplar {
+        label: labels(&[("user", "x")]),
+        value: 1.0,
+        timestamp: Some(timestamp(1_000)),
+    });
+    let mut stale_counter = counter(&[], STALE_NAN, 0);
+    stale_counter.counter.as_mut().unwrap().exemplar = exemplar.clone();
     let mut stale_native = native(0, vec![span(0, 1)], vec![2]);
     stale_native.sample_sum = STALE_NAN;
+    stale_native.exemplars = vec![exemplar.clone().unwrap()];
+    let mut stale_classic = classic_histogram(&[("s", "3")], &[(1.0, 2)], 2, STALE_NAN);
+    stale_classic.histogram.as_mut().unwrap().bucket[0].exemplar = exemplar;
     let input = encode(&[
         family(
             "g",
@@ -767,6 +782,7 @@ fn stale_markers_set_the_no_recorded_value_flag() {
             dto::MetricType::Gauge,
             vec![gauge(&[("s", "1")], STALE_NAN), gauge(&[("s", "2")], 1.0)],
         ),
+        family("c_total", "", dto::MetricType::Counter, vec![stale_counter]),
         family(
             "s",
             "",
@@ -784,7 +800,7 @@ fn stale_markers_set_the_no_recorded_value_flag() {
             vec![
                 histogram_metric(&[("s", "1")], stale_native),
                 histogram_metric(&[("s", "2")], native(0, vec![span(0, 1)], vec![2])),
-                classic_histogram(&[("s", "3")], &[(1.0, 2)], 2, STALE_NAN),
+                stale_classic,
                 classic_histogram(&[("s", "4")], &[(1.0, 2)], 2, 1.0),
             ],
         ),
@@ -792,15 +808,24 @@ fn stale_markers_set_the_no_recorded_value_flag() {
     let records = decode(&input, &DecodeOptions::default()).unwrap();
 
     let numbers = records.number_data_points().unwrap();
-    assert_eq!(flags(numbers), [1, 0]);
+    assert_eq!(flags(numbers), [1, 0, 1]);
     let values = numbers.column_by_name("double_value").unwrap();
-    assert!(values.is_null(0) && values.is_valid(1));
+    assert!(values.is_null(0) && values.is_valid(1) && values.is_null(2));
+    // Stale points drop their exemplars.
+    assert!(records.number_dp_exemplars().is_none());
+    assert!(records.exp_histogram_dp_exemplars().is_none());
+    assert!(records.histogram_dp_exemplars().is_none());
 
     // Like the text loop: zero count and sum and no quantiles.
     let summaries = records.summary_data_points().unwrap();
     assert_eq!(flags(summaries), [1, 1, 0]);
     assert_eq!(u64s(summaries, "count"), [0, 0, 3]);
     assert_eq!(f64s(summaries, "sum"), [0.0, 0.0, 1.0]);
+    let quantiles = summaries
+        .column_by_name("quantile")
+        .unwrap()
+        .as_list::<i32>();
+    assert_eq!(quantiles.value_offsets(), [0, 0, 0, 1]);
 
     let exponential = records.exp_histogram_data_points().unwrap();
     assert_eq!(flags(exponential), [1, 0]);
@@ -948,6 +973,46 @@ fn explicit_timestamps_are_tracked_only_when_enabled() {
         let points = records.number_data_points().map_or(0, |b| b.num_rows());
         assert_eq!(points, stale_points, "track_timestamps_staleness = {track}");
     }
+}
+
+#[test]
+fn untracked_points_keep_the_rows_of_stale_points() {
+    // Series 1 has no timestamp and is tracked. Series 2 has its own timestamp, so it is not
+    // tracked, but its points still give the family its rows for the stale points.
+    let histograms = |series: &[&str]| {
+        let mut metrics = Vec::new();
+        for &value in series {
+            let pairs = [("s", value)];
+            let mut exponential = histogram_metric(&pairs, native(0, vec![span(0, 1)], vec![2]));
+            let mut classic = classic_histogram(&pairs, &[(1.0, 2)], 2, 1.0);
+            if value == "1" {
+                exponential.timestamp_ms = 0;
+                classic.timestamp_ms = 0;
+            }
+            metrics.extend([exponential, classic]);
+        }
+        encode(&[family("h", "", dto::MetricType::Histogram, metrics)])
+    };
+    let opts = DecodeOptions::default()
+        .with_timestamp_ms(1_700_000_000_000)
+        .with_track_timestamps_staleness(false);
+    let mut decoder = ArrowDecoder::new();
+    let mut tracker = StalenessTracker::new();
+    let mut scrape = |input: &[u8]| {
+        decoder
+            .decode_with_staleness(input, &Format::PROTO_DELIM, &opts, &mut tracker)
+            .unwrap()
+    };
+    scrape(&histograms(&["2", "1"]));
+
+    let second = scrape(&histograms(&["2"]));
+    assert_eq!(metric_types(&second), [4, 3]);
+    let exponential = second.exp_histogram_data_points().unwrap();
+    assert_eq!(flags(exponential), [0, 1]);
+    assert_eq!(parent_ids(exponential), [0, 0]);
+    let classic = second.histogram_data_points().unwrap();
+    assert_eq!(flags(classic), [0, 1]);
+    assert_eq!(parent_ids(classic), [1, 1]);
 }
 
 /// Stale points per table: number, summary, explicit-bucket, and exponential histogram.
@@ -1527,6 +1592,85 @@ fn exemplar_label_named_metric_name_with_empty_value_is_dropped() {
         strings(records.number_dp_exemplar_attrs().unwrap(), "key"),
         ["user"]
     );
+}
+
+fn counter_with_exemplar(
+    pairs: &[(&str, &str)],
+    timestamp: Option<prost_types::Timestamp>,
+) -> Vec<u8> {
+    let mut metric = counter(&[], 1.0, 0);
+    metric.counter.as_mut().unwrap().exemplar = Some(dto::Exemplar {
+        label: labels(pairs),
+        value: 1.0,
+        timestamp,
+    });
+    encode(&[family(
+        "c_total",
+        "",
+        dto::MetricType::Counter,
+        vec![metric],
+    )])
+}
+
+#[test]
+fn exemplar_label_errors_match_the_text_decoder() {
+    let span_id = ("span_id", "0102030405060708");
+    let trace_id = ("trace_id", "0102030405060708090a0b0c0d0e0f10");
+    for pairs in [
+        &[span_id, span_id][..],
+        &[trace_id, ("a", "1"), trace_id][..],
+        &[("span_id", "x"), ("span_id", "y")][..],
+        &[("trace_id", ""), trace_id][..],
+        &[("a", ""), ("a", "")][..],
+        &[("a", "1"), ("b", "1"), ("a", "2")][..],
+    ] {
+        let input = counter_with_exemplar(pairs, Some(timestamp(1_000)));
+        let err = decode(&input, &DecodeOptions::default()).unwrap_err();
+        assert!(
+            matches!(err, DecodeError::DuplicateLabel { .. }),
+            "{pairs:?}: {err:?}"
+        );
+        let text_labels: Vec<_> = pairs.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
+        let text = format!(
+            "# TYPE c counter\nc_total 1 # {{{}}} 1 1\n# EOF\n",
+            text_labels.join(",")
+        );
+        let err = ArrowDecoder::new()
+            .decode(
+                text.as_bytes(),
+                &Format::OPEN_METRICS_1_0_0,
+                &DecodeOptions::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DecodeError::DuplicateLabel { .. }),
+            "text {pairs:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn exemplars_keep_invalid_ids_as_attributes_and_inherit_the_timestamp() {
+    let input = counter_with_exemplar(&[("span_id", "zz"), ("trace_id", "0102")], None);
+    let opts = DecodeOptions::default().with_timestamp_ms(1_800_000_000_000);
+    let records = decode(&input, &opts).unwrap();
+
+    let exemplars = records.number_dp_exemplars().unwrap();
+    assert_eq!(
+        timestamps(exemplars, "time_unix_nano"),
+        [Some(1_800_000_000_000_000_000)]
+    );
+    for column in ["span_id", "trace_id"] {
+        assert!(
+            exemplars
+                .column_by_name(column)
+                .is_none_or(|ids| ids.is_null(0)),
+            "{column}"
+        );
+    }
+    let attrs = records.number_dp_exemplar_attrs().unwrap();
+    assert_eq!(strings(attrs, "key"), ["span_id", "trace_id"]);
+    assert_eq!(strings(attrs, "str"), ["zz", "0102"]);
 }
 
 #[test]

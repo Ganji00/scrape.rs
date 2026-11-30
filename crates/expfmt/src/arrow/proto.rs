@@ -265,6 +265,7 @@ impl ArrowDecoder {
             // Labels are still checked, like the text loop does for dropped families.
             check_label_names(
                 &metric.label,
+                true,
                 &mut self.proto.label_order,
                 &self.current_family,
             )?;
@@ -292,6 +293,7 @@ impl ArrowDecoder {
                 "NumberDpExemplars",
                 &mut self.key_interner,
                 &mut self.val_interner,
+                &mut self.proto.label_order,
                 &self.current_family,
                 dp_id,
                 exemplar,
@@ -431,6 +433,7 @@ impl ArrowDecoder {
             // Labels are still checked, like for points of dropped untyped families.
             check_label_names(
                 &metric.label,
+                true,
                 &mut self.proto.label_order,
                 &self.current_family,
             )?;
@@ -495,6 +498,7 @@ impl ArrowDecoder {
                 exemplar_table,
                 &mut self.key_interner,
                 &mut self.val_interner,
+                &mut self.proto.label_order,
                 &self.current_family,
                 dp_id,
                 exemplar,
@@ -547,7 +551,12 @@ impl ArrowDecoder {
         }
         if has_empty_value {
             // Labels with empty values are not interned, but their names still count.
-            check_label_names(labels, &mut self.proto.label_order, &self.current_family)?;
+            check_label_names(
+                labels,
+                true,
+                &mut self.proto.label_order,
+                &self.current_family,
+            )?;
         }
         Ok(())
     }
@@ -564,11 +573,13 @@ fn exemplar_timestamp_overflow(timestamp: &prost_types::Timestamp) -> DecodeErro
     }
 }
 
-/// Rejects `__name__` and duplicate names among labels that are not interned. The labels are
-/// sorted by name in `order`, so a long label list takes O(L log L), not O(L^2).
+/// Checks the names of labels that are not interned. A label fails if another label has the
+/// same name, or if it is `__name__` and `reject_metric_name` is set. The labels are sorted by
+/// name in `order`, so a long label list takes O(L log L), not O(L^2).
 #[cold]
 fn check_label_names(
     labels: &[dto::LabelPair],
+    reject_metric_name: bool,
     order: &mut Vec<usize>,
     family: &CurrentFamily,
 ) -> Result<(), DecodeError> {
@@ -578,38 +589,20 @@ fn check_label_names(
     let mut previous = None;
     for &index in order.iter() {
         let name = labels[index].name.as_str();
-        if name == METRIC_NAME_LABEL || previous == Some(name) {
-            return Err(DecodeError::DuplicateLabel {
-                metric: family.name_string(),
-                label: name.to_owned(),
-            });
+        if (reject_metric_name && name == METRIC_NAME_LABEL) || previous == Some(name) {
+            return Err(duplicate_label(family, name));
         }
         previous = Some(name);
     }
     Ok(())
 }
 
-/// Rejects label `index` if it is `__name__` (when `reject_metric_name` is set) or if another
-/// label has the same name. Used for labels that are not interned.
 #[cold]
-fn check_label_name(
-    index: usize,
-    labels: &[dto::LabelPair],
-    reject_metric_name: bool,
-    family: &CurrentFamily,
-) -> Result<(), DecodeError> {
-    let name = labels[index].name.as_str();
-    let duplicate = labels
-        .iter()
-        .enumerate()
-        .any(|(other, label)| other != index && label.name == name);
-    if (reject_metric_name && name == METRIC_NAME_LABEL) || duplicate {
-        return Err(DecodeError::DuplicateLabel {
-            metric: family.name_string(),
-            label: name.to_owned(),
-        });
+fn duplicate_label(family: &CurrentFamily, name: &str) -> DecodeError {
+    DecodeError::DuplicateLabel {
+        metric: family.name_string(),
+        label: name.to_owned(),
     }
-    Ok(())
 }
 
 /// Appends a protobuf exemplar to `exemplars`, with `span_id` and `trace_id` labels moved to
@@ -620,6 +613,7 @@ fn push_proto_exemplar(
     table: &'static str,
     key_interner: &mut StringInterner,
     val_interner: &mut StringInterner,
+    label_order: &mut Vec<usize>,
     family: &CurrentFamily,
     dp_id: u32,
     exemplar: &dto::Exemplar,
@@ -636,27 +630,32 @@ fn push_proto_exemplar(
     };
     let mut span_id = None;
     let mut trace_id = None;
+    let mut seen_span_id = false;
+    let mut seen_trace_id = false;
+    let mut has_empty_value = false;
     let attr_start = exemplars.attrs.len();
     let mut prev_key_id = None;
     let mut sorted_by_key_id = true;
-    for (index, label) in exemplar.label.iter().enumerate() {
+    for label in &exemplar.label {
         if label.value.is_empty() {
-            // Exemplar labels may be named `__name__`, as the interned ones below.
-            check_label_name(index, &exemplar.label, false, family)?;
+            has_empty_value = true;
             continue;
         }
+        let value = label.value.as_bytes();
         let parsed = match label.name.as_str() {
-            "span_id" | "trace_id" => {
-                // A repeated `span_id` or `trace_id` is a duplicate label.
-                check_label_name(index, &exemplar.label, false, family)?;
-                let value = label.value.as_bytes();
-                if label.name == "span_id" {
-                    span_id = parse_hex_array::<8>(value);
-                    span_id.is_some()
-                } else {
-                    trace_id = parse_hex_array::<16>(value);
-                    trace_id.is_some()
+            "span_id" => {
+                if std::mem::replace(&mut seen_span_id, true) {
+                    return Err(duplicate_label(family, &label.name));
                 }
+                span_id = parse_hex_array::<8>(value);
+                span_id.is_some()
+            }
+            "trace_id" => {
+                if std::mem::replace(&mut seen_trace_id, true) {
+                    return Err(duplicate_label(family, &label.name));
+                }
+                trace_id = parse_hex_array::<16>(value);
+                trace_id.is_some()
             }
             _ => false,
         };
@@ -682,6 +681,10 @@ fn push_proto_exemplar(
             key_interner,
             family,
         )?;
+    }
+    if has_empty_value {
+        // Exemplar labels may be named `__name__`, as the interned ones above.
+        check_label_names(&exemplar.label, false, label_order, family)?;
     }
     exemplars.push_row(dp_id, ts_ns, exemplar.value, span_id, trace_id);
     Ok(())

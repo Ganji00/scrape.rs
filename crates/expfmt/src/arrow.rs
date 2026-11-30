@@ -1850,7 +1850,7 @@ impl ArrowDecoder {
             )?;
         }
         if has_empty_value {
-            self.check_uninterned_labels(label_spans, full_input, false)?;
+            self.check_uninterned_labels(label_spans, full_input, true)?;
         }
 
         Ok(special_val)
@@ -2089,16 +2089,15 @@ impl ArrowDecoder {
         Ok(())
     }
 
-    /// Checks the names of labels that are not interned: every label when `check_all` is set,
-    /// else only labels with empty values. A checked label fails if it is `__name__` or if
-    /// another label has the same name. The names are unescaped into scratch and sorted, so a
-    /// long label list takes O(L log L), not O(L^2).
+    /// Checks the names of labels that are not interned. A label fails if another label has the
+    /// same name, or if it is `__name__` and `reject_metric_name` is set. The names are unescaped
+    /// into scratch and sorted, so a long label list takes O(L log L), not O(L^2).
     #[cold]
     fn check_uninterned_labels(
         &mut self,
         label_spans: &[LabelSpan],
         full_input: &[u8],
-        check_all: bool,
+        reject_metric_name: bool,
     ) -> Result<(), DecodeError> {
         let names = &mut self.scratch.bytes;
         let order = &mut self.scratch.label_names;
@@ -2108,24 +2107,21 @@ impl ArrowDecoder {
             let raw_key = &full_input[span.name_start..span.name_end];
             let start = names.len();
             names.extend_from_slice(unescape_bytes_into(raw_key, true, &mut self.unescape_buf));
-            order.push((
-                start,
-                names.len(),
-                check_all || span.val_start == span.val_end,
-            ));
+            order.push((start, names.len()));
         }
         order.sort_unstable_by(|a, b| names[a.0..a.1].cmp(&names[b.0..b.1]));
-        let name_at = |i: usize| order.get(i).map(|&(start, end, _)| &names[start..end]);
-        for (i, &(start, end, checked)) in order.iter().enumerate() {
+        let mut previous = None;
+        for &(start, end) in order.iter() {
             let name = &names[start..end];
-            let duplicate =
-                i.checked_sub(1).and_then(name_at) == Some(name) || name_at(i + 1) == Some(name);
-            if checked && (name == METRIC_NAME_LABEL.as_bytes() || duplicate) {
+            if (reject_metric_name && name == METRIC_NAME_LABEL.as_bytes())
+                || previous == Some(name)
+            {
                 return Err(DecodeError::DuplicateLabel {
                     metric: self.current_family.name_string(),
                     label: String::from_utf8_lossy(name).into_owned(),
                 });
             }
+            previous = Some(name);
         }
         Ok(())
     }

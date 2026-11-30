@@ -289,13 +289,15 @@ fn dropped_series_and_exemplars_check_label_names() {
         )
         .unwrap_err();
     assert!(matches!(err, DecodeError::DuplicateLabel { .. }), "{err:?}");
-    // Only the empty label is checked, and exemplars may have a `__name__` label.
-    let records = dec.decode(
-        exemplar("__name__=\"x\",a=\"\"").as_bytes(),
-        &Format::OPEN_METRICS_1_0_0,
-        &opts,
-    );
-    assert_eq!(records.unwrap().num_data_points(), 1);
+    // Exemplars may have a `__name__` label, with or without a value.
+    for labels in ["__name__=\"x\",a=\"\"", "__name__=\"\",a=\"1\""] {
+        let records = dec.decode(
+            exemplar(labels).as_bytes(),
+            &Format::OPEN_METRICS_1_0_0,
+            &opts,
+        );
+        assert_eq!(records.unwrap().num_data_points(), 1, "{labels}");
+    }
 }
 
 #[test]
