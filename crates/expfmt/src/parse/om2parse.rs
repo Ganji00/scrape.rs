@@ -60,6 +60,7 @@ impl Exemplars {
 }
 
 /// Label text of an exploded series, from the input or from [`Pending::text`].
+#[derive(Clone)]
 enum PendingText<'a> {
     Input(&'a str),
     Arena(Range<usize>),
@@ -72,12 +73,20 @@ impl<'a> PendingText<'a> {
             Self::Arena(range) => &arena[range.clone()],
         }
     }
+
+    /// [`LabelsBuffer`] borrows only from the input, so arena text is copied.
+    fn to_cow(&self, arena: &str) -> Cow<'a, str> {
+        match self {
+            Self::Input(text) => Cow::Borrowed(text),
+            Self::Arena(range) => Cow::Owned(arena[range.clone()].to_owned()),
+        }
+    }
 }
 
 /// One flat series of a classic histogram or summary composite value.
 struct PendingSeries<'a> {
     series: Range<usize>,
-    name: Range<usize>,
+    name: PendingText<'a>,
     injected: Option<(&'static str, PendingText<'a>)>,
     value: f64,
 }
@@ -135,12 +144,13 @@ impl<'a> Pending<'a> {
     /// Queues one series per `bound:value` item of `list`. Returns whether a bound is `+Inf`.
     fn push_bounds(
         &mut self,
-        family: &str,
+        family: &PendingText<'a>,
         field: &BoundsField,
         list: Option<&'a str>,
     ) -> Result<bool, String> {
         let mut previous = f64::NEG_INFINITY;
         let mut has_infinity = false;
+        let name = self.series_name(family, field.suffix);
         for part in list_items(required(list, field.key)?)? {
             let cut = if field.cut_at_last_colon {
                 part.rsplit_once(':')
@@ -153,54 +163,55 @@ impl<'a> Pending<'a> {
             let bound =
                 sorted_float_label(bound.trim(), &mut previous, field.plural, &mut self.text)?;
             has_infinity |= bound.resolve(&self.text) == "+Inf";
-            self.push(family, field.suffix, Some((field.label, bound)), value);
+            self.push(name.clone(), Some((field.label, bound)), value);
         }
         Ok(has_infinity)
     }
 
-    /// Queues a flat series named `family` + `suffix` with Go's `appendSeriesBytes` identity.
+    /// Keeps the unescaped family name, borrowed from the input when it has no escapes.
+    fn family(&mut self, family: Cow<'a, str>) -> PendingText<'a> {
+        match family {
+            Cow::Borrowed(family) => PendingText::Input(family),
+            Cow::Owned(family) => {
+                let start = self.text.len();
+                self.text.push_str(&family);
+                PendingText::Arena(start..self.text.len())
+            }
+        }
+    }
+
+    /// Returns `family` + `suffix`, without a copy when `suffix` is empty.
+    fn series_name(&mut self, family: &PendingText<'a>, suffix: &str) -> PendingText<'a> {
+        if suffix.is_empty() {
+            return family.clone();
+        }
+        let start = self.text.len();
+        match family {
+            PendingText::Input(family) => self.text.push_str(family),
+            PendingText::Arena(range) => self.text.extend_from_within(range.clone()),
+        }
+        self.text.push_str(suffix);
+        PendingText::Arena(start..self.text.len())
+    }
+
+    /// Queues a flat series with Go's `appendSeriesBytes` identity.
     fn push(
         &mut self,
-        family: &str,
-        suffix: &str,
+        name: PendingText<'a>,
         injected: Option<(&'static str, PendingText<'a>)>,
         value: f64,
     ) {
-        let name_start = self.text.len();
-        self.text.push_str(family);
-        self.text.push_str(suffix);
-        let name = name_start..self.text.len();
         let series_start = self.series_bytes.len();
-        // `line_labels` is sorted and "__name__" sorts before "le" and "quantile", so merging
-        // the two keeps Go's sorted label order without sorting per series.
-        let mut special = [(METRIC_NAME_LABEL, &self.text[name.clone()])]
-            .into_iter()
-            .chain(
-                injected
-                    .as_ref()
-                    .map(|(label, text)| (*label, text.resolve(&self.text))),
-            )
-            .peekable();
+        let text = &self.text;
         let out = &mut self.series_bytes;
-        for (label, label_value) in &self.line_labels {
-            while let Some((special_label, special_value)) =
-                special.next_if(|(special_label, _)| {
-                    // On a name tie, Go puts `__name__` before the line label and the injected
-                    // bound after it.
-                    match (*special_label).cmp(label.as_ref()) {
-                        Ordering::Less => true,
-                        Ordering::Equal => *special_label == METRIC_NAME_LABEL,
-                        Ordering::Greater => false,
-                    }
-                })
-            {
-                append_series_label(out, special_label, special_value);
-            }
-            append_series_label(out, label, label_value);
-        }
-        for (special_label, special_value) in special {
-            append_series_label(out, special_label, special_value);
-        }
+        merge_labels(
+            self.line_labels
+                .iter()
+                .map(|(label, value)| (label.as_ref(), value.as_ref())),
+            special_labels(&name, &injected, |text_value| text_value.resolve(text))
+                .map(|(label, value)| -> (&str, &str) { (label, value) }),
+            |label, value| append_series_label(out, label, value),
+        );
         self.entries.push(PendingSeries {
             series: series_start..self.series_bytes.len(),
             name,
@@ -210,23 +221,56 @@ impl<'a> Pending<'a> {
     }
 
     fn write_labels(&self, entry: &PendingSeries<'a>, buf: &mut LabelsBuffer<'a>) {
-        // LabelsBuffer borrows only from the input, so the `__name__` and formatted bound
-        // that live in `text` are copied.
-        buf.push(
-            Cow::Borrowed(METRIC_NAME_LABEL),
-            Cow::Owned(self.text[entry.name.clone()].to_owned()),
+        merge_labels(
+            self.line_labels
+                .iter()
+                .map(|(label, value)| (label.clone(), value.clone())),
+            special_labels(&entry.name, &entry.injected, |text_value| {
+                text_value.to_cow(&self.text)
+            })
+            .map(|(label, value)| (Cow::Borrowed(label), value)),
+            |label, value| buf.push(label, value),
         );
-        for (name, value) in &self.line_labels {
-            buf.push(name.clone(), value.clone());
+    }
+}
+
+/// `__name__` and the injected bound of an exploded series, in that order.
+fn special_labels<'p, 'a, V>(
+    name: &'p PendingText<'a>,
+    injected: &'p Option<(&'static str, PendingText<'a>)>,
+    mut value: impl FnMut(&'p PendingText<'a>) -> V,
+) -> impl Iterator<Item = (&'static str, V)> {
+    let name = (METRIC_NAME_LABEL, value(name));
+    let injected = injected
+        .as_ref()
+        .map(|(label, text_value)| (*label, value(text_value)));
+    std::iter::once(name).chain(injected)
+}
+
+/// Merges the sorted line labels with `special`, which is sorted too, so the labels come out
+/// in Go's order without a sort per series.
+fn merge_labels<N: AsRef<str>, V>(
+    line: impl IntoIterator<Item = (N, V)>,
+    special: impl IntoIterator<Item = (N, V)>,
+    mut emit: impl FnMut(N, V),
+) {
+    let mut special = special.into_iter().peekable();
+    for (label, value) in line {
+        while let Some((special_label, special_value)) = special.next_if(|(special_label, _)| {
+            // On a name tie, Go puts `__name__` before the line label and the injected
+            // bound after it.
+            match special_label.as_ref().cmp(label.as_ref()) {
+                Ordering::Less => true,
+                Ordering::Equal => special_label.as_ref() == METRIC_NAME_LABEL,
+                Ordering::Greater => false,
+            }
+        }) {
+            emit(special_label, special_value);
         }
-        if let Some((label, text)) = &entry.injected {
-            let value = match text {
-                PendingText::Input(text) => Cow::Borrowed(*text),
-                PendingText::Arena(range) => Cow::Owned(self.text[range.clone()].to_owned()),
-            };
-            buf.push(Cow::Borrowed(label), value);
-        }
-        buf.sort();
+        emit(label, value);
+    }
+    for (special_label, special_value) in special {
+        emit(special_label, special_value);
     }
 }
 
@@ -583,10 +627,13 @@ impl<'a> OpenMetrics2Parser<'a> {
             return Ok(Entry::Histogram);
         }
         self.pending.set_line_labels(self.lexer.input, &self.labels);
-        let family = unescape_label(std::str::from_utf8(self.metric_name()).unwrap_or_default());
+        let family = self.pending.family(unescape_label(
+            std::str::from_utf8(self.metric_name()).unwrap_or_default(),
+        ));
         for (key, suffix, field) in fields.count_and_sum(gauge) {
             let value = required_float(field, key)?;
-            self.pending.push(&family, suffix, None, value);
+            let name = self.pending.series_name(&family, suffix);
+            self.pending.push(name, None, value);
         }
         if summary {
             self.pending
@@ -1179,6 +1226,59 @@ mod tests {
         parser.labels(&mut labels);
         let values: Vec<&str> = labels.iter().map(|(_, value)| value).collect();
         assert_eq!(values, ["h_bucket", "0.5", "+Inf"]);
+    }
+
+    #[test]
+    fn summary_quantile_labels_borrow_the_input() {
+        let input =
+            b"# TYPE s summary\ns{a=\"x\",z=\"y\"} {count:1,sum:1,quantile:[0.5:1]}\n# EOF\n";
+        let mut parser = OpenMetrics2Parser::new(input);
+        let mut labels = LabelsBuffer::new();
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Type)));
+        for _ in 0..3 {
+            assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
+        }
+        parser.labels(&mut labels);
+        let pairs: Vec<(&str, &str)> = labels.iter().collect();
+        assert_eq!(
+            pairs,
+            [
+                ("__name__", "s"),
+                ("a", "x"),
+                ("quantile", "0.5"),
+                ("z", "y")
+            ]
+        );
+        assert!(
+            labels.as_slice().iter().all(|(label, value)| matches!(
+                (label, value),
+                (Cow::Borrowed(_), Cow::Borrowed(_))
+            ))
+        );
+    }
+
+    #[test]
+    fn escaped_family_names_keep_their_suffix() {
+        let input =
+            b"# TYPE \"h\\\"x\" histogram\n{\"h\\\"x\"} {count:1,sum:2,bucket:[+Inf:1]}\n# EOF\n";
+        let mut parser = OpenMetrics2Parser::new(input);
+        let mut labels = LabelsBuffer::new();
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Type)));
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
+            parser.labels(&mut labels);
+            names.push(labels.get("__name__").map(str::to_owned));
+        }
+        assert_eq!(
+            names,
+            [
+                Some("h\"x_count".to_owned()),
+                Some("h\"x_sum".to_owned()),
+                Some("h\"x_bucket".to_owned())
+            ]
+        );
+        assert_eq!(parser.series().0, b"h\"x_bucket\xffle\xff+Inf");
     }
 
     #[test]
