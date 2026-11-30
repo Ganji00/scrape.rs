@@ -1253,8 +1253,10 @@ mod tests {
 
     #[test]
     fn escaped_family_names_keep_their_suffix() {
-        let input =
-            b"# TYPE \"h\\\"x\" histogram\n{\"h\\\"x\"} {count:1,sum:2,bucket:[+Inf:1]}\n# EOF\n";
+        let input = br#"# TYPE "h\"x" histogram
+{"h\"x","l\"m"="n\\o\"p"} {count:1,sum:2,bucket:[+Inf:1]}
+# EOF
+"#;
         let mut parser = OpenMetrics2Parser::new(input);
         let mut labels = LabelsBuffer::new();
         assert_eq!(parser.next_entry(), Ok(Some(Entry::Type)));
@@ -1272,7 +1274,11 @@ mod tests {
                 Some("h\"x_bucket".to_owned())
             ]
         );
-        assert_eq!(parser.series().0, b"h\"x_bucket\xffle\xff+Inf");
+        assert_eq!(labels.get("l\"m"), Some("n\\o\"p"));
+        assert_eq!(
+            parser.series().0,
+            b"h\"x_bucket\xffl\"m\xffn\\o\"p\xffle\xff+Inf"
+        );
     }
 
     #[test]
@@ -1389,8 +1395,8 @@ mod tests {
     // Expected values come from Go's OpenMetrics2Parser v0.315.1 on the same input.
     #[test]
     fn unescapes_like_go() {
-        let input = br#"# HELP "a.b" x \" y \\ z \n w
-{"a.b","q\"r"="s\\t\nu\"v"} 1 # {"e\"x"="f\\g\nh"} 2 3
+        let input = br#"# HELP "a\"b" x \" y \\ z \n w
+{"a\"b","q\"r"="s\\t\nu\"v"} 1 # {"e\"x"="f\\g\nh"} 2 3
 # EOF
 "#;
         let mut parser = OpenMetrics2Parser::new(input);
@@ -1399,7 +1405,7 @@ mod tests {
         assert_eq!(parser.help().1.as_ref(), b"x \" y \\ z \n w");
         assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
         parser.labels(&mut labels);
-        assert_eq!(labels.get("__name__"), Some("a.b"));
+        assert_eq!(labels.get("__name__"), Some("a\"b"));
         assert_eq!(labels.get("q\"r"), Some("s\\t\nu\"v"));
         assert_eq!(parser.exemplar(&mut labels), Some((2.0, Some(3000))));
         // Go keeps exemplar label names escaped.
