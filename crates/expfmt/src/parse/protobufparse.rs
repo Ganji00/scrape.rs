@@ -43,7 +43,7 @@ pub struct ProtobufParser<'a> {
     /// Offset of the next length prefix in `input`.
     pos: usize,
     family: pb::MetricFamily<'a>,
-    /// `family.r#type`, or `Counter` like prost's getter when it is not a known type.
+    /// `family.r#type`, set once the family is checked.
     kind: pb::MetricType,
     /// The current metric, decoded by `next_metric`.
     metric: pb::Metric<'a>,
@@ -121,7 +121,6 @@ impl<'a> ProtobufParser<'a> {
             })?;
         self.pos += varint_len + message.len();
         self.family.decode(message)?;
-        self.kind = pb::MetricType::from_wire(self.family.r#type).unwrap_or_default();
         self.next_metric_index = 0;
         Ok(true)
     }
@@ -328,11 +327,12 @@ impl<'a> ProtobufParser<'a> {
                 offset: family_offset,
             });
         }
-        if pb::MetricType::from_wire(self.family.r#type).is_none() {
+        let Some(kind) = pb::MetricType::from_wire(self.family.r#type) else {
             return Err(ParseError::InvalidMetricType(
                 self.family.r#type.to_string(),
             ));
-        }
+        };
+        self.kind = kind;
         self.entry_bytes.clear();
         self.entry_bytes
             .extend_from_slice(self.family.name.as_bytes());
@@ -1318,7 +1318,11 @@ mod tests {
         let family = dto::MetricFamily {
             name: "s".to_owned(),
             r#type: dto::MetricType::Summary as i32,
-            metric: vec![summary(9, empty_label_name), summary(1, Vec::new())],
+            metric: vec![
+                summary(9, empty_label_name.clone()),
+                summary(1, Vec::new()),
+                summary(9, empty_label_name),
+            ],
             ..Default::default()
         };
         let mut message = family.encode_to_vec();
@@ -1349,6 +1353,7 @@ mod tests {
                 Some(1.0),
                 Some(10.0),
                 Some(100.0),
+                None,
                 None,
                 Some(2.0),
                 Some(20.0),

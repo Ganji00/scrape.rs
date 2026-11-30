@@ -236,7 +236,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// `MetricFamily` without its metrics, which stay encoded until [`Metric::decode`].
 /// `io.prometheus.client.MetricType`, by its wire value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(i32)]
@@ -264,6 +263,7 @@ impl MetricType {
     }
 }
 
+/// `MetricFamily` without its metrics, which stay encoded until [`Metric::decode`].
 #[derive(Debug, Default)]
 pub(super) struct MetricFamily<'a> {
     pub(super) name: &'a str,
@@ -347,8 +347,8 @@ impl Exemplar {
     }
 
     /// Merges the exemplar in `buf` into `slot`, appending its labels to `labels`. The labels
-    /// of one exemplar must stay at the end of `labels` while it is merged, so each buffer
-    /// holds the labels of one repeated exemplar field at most.
+    /// of one exemplar must stay at the end of `labels`, so no other exemplar may append to
+    /// `labels` while `slot` can still be merged again.
     fn merge<'a>(
         slot: &mut Option<Self>,
         labels: &mut Vec<(&'a str, &'a str)>,
@@ -883,6 +883,8 @@ mod tests {
         let empty = dto::Metric::default().encode_to_vec();
         metric.decode(&empty).unwrap();
         assert_matches_prost(&metric, &dto::Metric::default());
+        assert!(metric.counter_exemplar_labels.is_empty());
+        assert!(metric.exemplar_labels.is_empty());
     }
 
     #[test]
@@ -1100,5 +1102,11 @@ mod tests {
         assert_eq!(decoded.metrics.len(), 2);
         assert_eq!(decoded.metrics[0], sample_metric().encode_to_vec());
         assert!(decoded.metrics[1].is_empty());
+        decoded.decode(&[]).unwrap();
+        assert_eq!(
+            (decoded.name, decoded.help, decoded.r#type, decoded.unit),
+            ("", "", 0, "")
+        );
+        assert!(decoded.metrics.is_empty());
     }
 }
