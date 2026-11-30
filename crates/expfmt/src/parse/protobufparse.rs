@@ -197,9 +197,12 @@ impl<'a> ProtobufParser<'a> {
             ));
         }
         let suffix = self.series_suffix();
-        self.series_name.clear();
-        self.series_name.push_str(self.family.name);
-        self.series_name.push_str(suffix);
+        // Only summary `_count` and `_sum` read it, `label_at` borrows the family name otherwise.
+        if !suffix.is_empty() {
+            self.series_name.clear();
+            self.series_name.push_str(self.family.name);
+            self.series_name.push_str(suffix);
+        }
         if self.kind() == dto::MetricType::Summary
             && self.field_pos == -1
             && self.metric.summary.quantile.is_empty()
@@ -228,7 +231,7 @@ impl<'a> ProtobufParser<'a> {
         self.entry_bytes = entry_bytes;
         self.label_order = order;
 
-        if self.state == Some(Entry::Histogram) {
+        if self.is_histogram_kind() {
             self.load_histogram()?;
         }
         Ok(())
@@ -312,6 +315,7 @@ impl<'a> ProtobufParser<'a> {
     fn start_family(&mut self) -> Result<bool, ParseError> {
         self.exemplar_pos = 0;
         self.field_pos = -2;
+        self.fields_done = false;
         let family_offset = self.pos;
         if !self.next_metric_family()? {
             return Ok(false);
@@ -369,29 +373,33 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
                         self.state = None;
                         continue;
                     }
+                    // Set after `update_series`, so a call after its error reads the next metric.
+                    self.update_series()?;
                     self.state = Some(if self.is_histogram_kind() {
                         Entry::Histogram
                     } else {
                         Entry::Series
                     });
-                    self.update_series()?;
                 }
                 Some(Entry::Series) => {
-                    if self.kind() == dto::MetricType::Summary {
-                        if !self.fields_done {
-                            self.field_pos += 1;
-                            self.update_series()?;
-                            return Ok(self.state);
-                        }
-                        self.field_pos = -2;
-                        self.fields_done = false;
-                        self.exemplar_pos = 0;
+                    let is_summary = self.kind() == dto::MetricType::Summary;
+                    if is_summary && !self.fields_done {
+                        self.field_pos += 1;
+                        self.update_series()?;
+                        return Ok(self.state);
                     }
                     if !self.next_metric()? {
                         self.state = None;
                         continue;
                     }
+                    // Reset once the next metric decodes, and `fields_done` once it is valid, so
+                    // a call after an error moves on instead of returning more of a bad summary.
+                    if is_summary {
+                        self.field_pos = -2;
+                        self.exemplar_pos = 0;
+                    }
                     self.update_series()?;
+                    self.fields_done = false;
                 }
                 Some(Entry::Histogram) => {
                     // Go keeps both positions here and loses the next histogram's exemplars.
@@ -1286,5 +1294,66 @@ mod tests {
         assert_eq!(parser.next_entry().unwrap(), Some(Entry::Series));
         assert_eq!(parser.series().2, 2.0);
         assert_eq!(parser.next_entry().unwrap(), None);
+    }
+
+    #[test]
+    fn summary_moves_past_malformed_metrics() {
+        let summary = |count: u64, label: Vec<dto::LabelPair>| dto::Metric {
+            label,
+            summary: Some(dto::Summary {
+                sample_count: count,
+                sample_sum: 10.0 * count as f64,
+                quantile: vec![dto::Quantile {
+                    quantile: 0.5,
+                    value: 100.0 * count as f64,
+                }],
+                start_timestamp: None,
+            }),
+            ..Default::default()
+        };
+        let empty_label_name = vec![dto::LabelPair {
+            name: String::new(),
+            value: "v".to_owned(),
+        }];
+        let family = dto::MetricFamily {
+            name: "s".to_owned(),
+            r#type: dto::MetricType::Summary as i32,
+            metric: vec![summary(9, empty_label_name), summary(1, Vec::new())],
+            ..Default::default()
+        };
+        let mut message = family.encode_to_vec();
+        // A metric with a truncated `timestamp_ms` varint, then a valid one.
+        prost::encoding::bytes::encode(4, &vec![0x30, 0x80], &mut message);
+        prost::encoding::bytes::encode(4, &summary(2, Vec::new()).encode_to_vec(), &mut message);
+        let mut input = Vec::new();
+        prost::encoding::encode_varint(message.len() as u64, &mut input);
+        input.extend(message);
+
+        let mut parser = ProtobufParser::new(&input);
+        assert_eq!(parser.next_entry().unwrap(), Some(Entry::Help));
+        assert_eq!(parser.next_entry().unwrap(), Some(Entry::Type));
+        // `None` is an error. Each error skips the bad metric instead of failing again or
+        // returning more series of it.
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            match parser.next_entry() {
+                Ok(Some(_)) => got.push(Some(parser.series().2)),
+                Ok(None) => break,
+                Err(_) => got.push(None),
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                None,
+                Some(1.0),
+                Some(10.0),
+                Some(100.0),
+                None,
+                Some(2.0),
+                Some(20.0),
+                Some(200.0),
+            ]
+        );
     }
 }

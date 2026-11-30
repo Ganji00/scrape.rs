@@ -676,13 +676,18 @@ mod tests {
             .collect();
         assert_eq!(got.labels(buffer), labels);
         assert_eq!(got.value.to_bits(), want.value.to_bits());
-        assert_eq!(
-            got.timestamp,
-            want.timestamp.as_ref().map(|timestamp| Timestamp {
-                seconds: timestamp.seconds,
-                nanos: timestamp.nanos,
-            })
-        );
+        assert_eq!(got.timestamp, timestamp(want.timestamp.as_ref()));
+    }
+
+    fn timestamp(want: Option<&prost_types::Timestamp>) -> Option<Timestamp> {
+        want.map(|want| Timestamp {
+            seconds: want.seconds,
+            nanos: want.nanos,
+        })
+    }
+
+    fn prost_timestamp(seconds: i64, nanos: i32) -> Option<prost_types::Timestamp> {
+        Some(prost_types::Timestamp { seconds, nanos })
     }
 
     /// Checks every field `decode` returns against the prost-decoded `want`.
@@ -706,9 +711,17 @@ mod tests {
             metric.counter.exemplar.as_ref(),
             counter.exemplar.as_ref(),
         );
+        assert_eq!(
+            metric.counter.start_timestamp,
+            timestamp(counter.start_timestamp.as_ref())
+        );
         let summary = want.summary.clone().unwrap_or_default();
         assert_eq!(metric.summary.sample_count, summary.sample_count);
         assert_eq!(metric.summary.sample_sum, summary.sample_sum);
+        assert_eq!(
+            metric.summary.start_timestamp,
+            timestamp(summary.start_timestamp.as_ref())
+        );
         let quantiles: Vec<_> = summary
             .quantile
             .iter()
@@ -722,8 +735,15 @@ mod tests {
         let got = &metric.histogram;
         assert_eq!(got.sample_count, histogram.sample_count);
         assert_eq!(got.sample_count_float, histogram.sample_count_float);
+        assert_eq!(got.sample_sum, histogram.sample_sum);
+        assert_eq!(
+            got.start_timestamp,
+            timestamp(histogram.start_timestamp.as_ref())
+        );
         assert_eq!(got.schema, histogram.schema);
+        assert_eq!(got.zero_threshold, histogram.zero_threshold);
         assert_eq!(got.zero_count, histogram.zero_count);
+        assert_eq!(got.zero_count_float, histogram.zero_count_float);
         assert_eq!(got.positive_delta, histogram.positive_delta);
         assert_eq!(got.negative_delta, histogram.negative_delta);
         assert_eq!(got.positive_count, histogram.positive_count);
@@ -743,6 +763,10 @@ mod tests {
         for (got_bucket, want_bucket) in got.bucket.iter().zip(&histogram.bucket) {
             assert_eq!(got_bucket.upper_bound, want_bucket.upper_bound);
             assert_eq!(got_bucket.cumulative_count, want_bucket.cumulative_count);
+            assert_eq!(
+                got_bucket.cumulative_count_float,
+                want_bucket.cumulative_count_float
+            );
             assert_exemplar(
                 &metric.exemplar_labels,
                 got_bucket.exemplar.as_ref(),
@@ -771,10 +795,11 @@ mod tests {
                     value: "ü".to_owned(),
                 },
             ],
+            gauge: Some(dto::Gauge { value: 2.5 }),
             counter: Some(dto::Counter {
                 value: 3.5,
                 exemplar: Some(exemplar("c", 1.0)),
-                start_timestamp: None,
+                start_timestamp: prost_timestamp(3, 4),
             }),
             summary: Some(dto::Summary {
                 sample_count: 4,
@@ -783,29 +808,39 @@ mod tests {
                     quantile: 0.5,
                     value: 7.0,
                 }],
-                start_timestamp: None,
+                start_timestamp: prost_timestamp(5, 6),
             }),
+            untyped: Some(dto::Untyped { value: 6.5 }),
             histogram: Some(dto::Histogram {
                 sample_count: 9,
+                sample_count_float: 9.5,
+                sample_sum: 4.5,
+                bucket: vec![dto::Bucket {
+                    cumulative_count: 3,
+                    cumulative_count_float: 3.5,
+                    upper_bound: 0.25,
+                    exemplar: Some(exemplar("b", 0.1)),
+                }],
+                start_timestamp: prost_timestamp(7, 8),
                 schema: -3,
+                zero_threshold: 0.125,
                 zero_count: 1,
+                zero_count_float: 1.5,
+                negative_span: vec![dto::BucketSpan {
+                    offset: 1,
+                    length: 2,
+                }],
+                negative_delta: vec![2, -1],
+                negative_count: vec![1.0, 2.5],
                 positive_span: vec![dto::BucketSpan {
                     offset: -2,
                     length: 2,
                 }],
                 positive_delta: vec![-1, 4],
-                negative_count: vec![1.0, 2.5],
-                bucket: vec![dto::Bucket {
-                    cumulative_count: 3,
-                    upper_bound: 0.25,
-                    exemplar: Some(exemplar("b", 0.1)),
-                    ..Default::default()
-                }],
+                positive_count: vec![0.5, 4.0],
                 exemplars: vec![exemplar("h1", 2.0), exemplar("h2", 3.0)],
-                ..Default::default()
             }),
             timestamp_ms: -7,
-            ..Default::default()
         }
     }
 
@@ -827,15 +862,40 @@ mod tests {
     fn merges_repeated_message_fields_like_prost() {
         // Concatenated encodings of the same message merge: scalars are replaced, repeated
         // fields appended, and message fields merged recursively.
-        let first = sample_metric();
-        let mut second = sample_metric();
-        second.label.truncate(1);
-        second.counter.as_mut().unwrap().value = 8.0;
-        second.counter.as_mut().unwrap().exemplar = Some(exemplar("d", 5.0));
+        // `second` sets fields `first` leaves unset, or empty messages, so a merge that resets
+        // a field fails. Timestamps merge `seconds` from `first` and `nanos` from `second`.
+        let mut first = sample_metric();
+        first.counter.as_mut().unwrap().start_timestamp = prost_timestamp(3, 0);
+        first.summary.as_mut().unwrap().sample_sum = 0.0;
+        first.histogram.as_mut().unwrap().zero_threshold = 0.0;
+        let second = dto::Metric {
+            label: first.label[..1].to_vec(),
+            gauge: Some(dto::Gauge::default()),
+            counter: Some(dto::Counter {
+                value: 8.0,
+                exemplar: Some(exemplar("d", 5.0)),
+                start_timestamp: prost_timestamp(0, 4),
+            }),
+            summary: Some(dto::Summary {
+                sample_sum: 2.5,
+                ..Default::default()
+            }),
+            untyped: Some(dto::Untyped::default()),
+            histogram: Some(dto::Histogram {
+                zero_threshold: 0.5,
+                positive_delta: vec![1],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         let mut encoded = first.encode_to_vec();
         encoded.extend(second.encode_to_vec());
 
         let want = dto::Metric::decode(encoded.as_slice()).unwrap();
+        assert_eq!(
+            want.counter.as_ref().unwrap().start_timestamp,
+            prost_timestamp(3, 4)
+        );
         assert_eq!(
             want.counter
                 .as_ref()
@@ -925,10 +985,29 @@ mod tests {
         prost::encoding::bytes::encode(1, &vec![0xff], &mut bad_utf8);
         let mut label = Vec::new();
         prost::encoding::bytes::encode(1, &bad_utf8, &mut label);
+        let mut key_too_large = Vec::new();
+        prost::encoding::encode_varint((1 << 32) | 8, &mut key_too_large);
+        key_too_large.push(0x01);
 
-        let cases: [&[u8]; 7] = [
+        let cases: [&[u8]; 14] = [
             // Truncated varint.
             &[0x30, 0x80],
+            // 10th varint byte above 1, then an 11-byte varint.
+            &[
+                0x30, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+            ],
+            &[
+                0x30, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+            ],
+            // Key above `u32::MAX`.
+            &key_too_large,
+            // Unterminated group 99, and group 99 closed by end group 100.
+            &[0x9b, 0x06],
+            &[0x9b, 0x06, 0xa4, 0x06],
+            // Histogram with a truncated packed `positive_count` double.
+            &[0x3a, 0x05, 0x72, 0x03, 0x00, 0x00, 0x00],
+            // Histogram with a truncated packed `positive_delta` sint64.
+            &[0x3a, 0x03, 0x6a, 0x01, 0x80],
             // Field number 0.
             &[0x00, 0x01],
             // Wire type 7.
@@ -954,6 +1033,25 @@ mod tests {
                 "accepted {case:x?}"
             );
         }
+    }
+
+    #[test]
+    fn limits_group_nesting_like_prost() {
+        let nested_groups = |depth: usize| {
+            let mut encoded = [0x9b, 0x06].repeat(depth);
+            encoded.extend([0x9c, 0x06].repeat(depth));
+            encoded
+        };
+        let limit = RECURSION_LIMIT as usize;
+        let deepest = nested_groups(limit);
+        assert!(dto::Metric::decode(deepest.as_slice()).is_ok());
+        Metric::default().decode(&deepest).unwrap();
+        let too_deep = nested_groups(limit + 1);
+        assert!(dto::Metric::decode(too_deep.as_slice()).is_err());
+        assert!(matches!(
+            Metric::default().decode(&too_deep),
+            Err(ParseError::InvalidProtobuf(_))
+        ));
     }
 
     #[test]
