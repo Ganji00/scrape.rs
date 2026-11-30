@@ -17,6 +17,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::ops::Range;
 
 use super::float::{FloatBuf, common_openmetrics_float, format_openmetrics_float, parse_go_float};
@@ -795,7 +796,8 @@ impl<'v> CompositeFields<'v> {
         // Go reports an unknown field only after `kvMap` has checked every part for a
         // missing ':' and for duplicates, so keep unknown keys until the loop ends. This
         // allocates only for input that is rejected.
-        let mut unknown: Vec<&str> = Vec::new();
+        let mut unknown: HashSet<&str> = HashSet::new();
+        let mut first_unknown = None;
         for part in split_top_level(inner) {
             let part = part.trim();
             if part.is_empty() {
@@ -819,11 +821,11 @@ impl<'v> CompositeFields<'v> {
                 ("positive_buckets", false) => &mut fields.positive_buckets,
                 ("negative_spans", false) => &mut fields.negative_spans,
                 ("negative_buckets", false) => &mut fields.negative_buckets,
-                _ if unknown.contains(&key) => {
+                _ if !unknown.insert(key) => {
                     return Err(format!("duplicate composite field {key:?}"));
                 }
                 _ => {
-                    unknown.push(key);
+                    first_unknown.get_or_insert(key);
                     continue;
                 }
             };
@@ -831,7 +833,7 @@ impl<'v> CompositeFields<'v> {
                 return Err(format!("duplicate composite field {key:?}"));
             }
         }
-        if let Some(key) = unknown.first() {
+        if let Some(key) = first_unknown {
             return Err(format!("unknown composite field {key:?}"));
         }
         Ok(fields)
@@ -1127,6 +1129,7 @@ mod tests {
     fn eof_only_input_has_no_entries() {
         let mut parser = OpenMetrics2Parser::new(b"# EOF\n");
         assert_eq!(parser.next_entry(), Ok(None));
+        assert_eq!(parser.next_entry(), Ok(None));
     }
 
     #[test]
@@ -1260,6 +1263,56 @@ mod tests {
     }
 
     #[test]
+    fn truncated_line_misses_eof() {
+        for input in ["a 1", "a 1 # {id=\"x\"} 2", "a 1 # {id=\"x\"} 2 3"] {
+            let mut parser = OpenMetrics2Parser::new(input.as_bytes());
+            assert_eq!(parser.next_entry(), Err(ParseError::MissingEof), "{input}");
+        }
+    }
+
+    // Expected values come from Go's OpenMetrics2Parser v0.315.1 on the same input.
+    #[test]
+    fn nan_values_use_go_bits() {
+        let input = b"# TYPE g gauge\ng NaN # {} NaN 1\nu NaN\n\
+            # TYPE s summary\ns {count:NaN,sum:NaN,quantile:[0.5:NaN]}\n# EOF\n";
+        let mut parser = OpenMetrics2Parser::new(input);
+        let mut labels = LabelsBuffer::new();
+        let go_nan = 0x7ff8_0000_0000_0001;
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Type)));
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
+        assert_eq!(parser.series().2.to_bits(), go_nan);
+        let (exemplar_value, _) = parser.exemplar(&mut labels).unwrap();
+        assert_eq!(exemplar_value.to_bits(), go_nan);
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
+        assert_eq!(parser.series().2.to_bits(), go_nan);
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Type)));
+        for _ in 0..3 {
+            assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
+            assert_eq!(parser.series().2.to_bits(), go_nan);
+        }
+    }
+
+    // Expected values come from Go's OpenMetrics2Parser v0.315.1 on the same input.
+    #[test]
+    fn unescapes_like_go() {
+        let input = br#"# HELP "a.b" x \" y \\ z \n w
+{"a.b","q\"r"="s\\t\nu\"v"} 1 # {"e\"x"="f\\g\nh"} 2 3
+# EOF
+"#;
+        let mut parser = OpenMetrics2Parser::new(input);
+        let mut labels = LabelsBuffer::new();
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Help)));
+        assert_eq!(parser.help().1.as_ref(), b"x \" y \\ z \n w");
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
+        parser.labels(&mut labels);
+        assert_eq!(labels.get("__name__"), Some("a.b"));
+        assert_eq!(labels.get("q\"r"), Some("s\\t\nu\"v"));
+        assert_eq!(parser.exemplar(&mut labels), Some((2.0, Some(3000))));
+        // Go keeps exemplar label names escaped.
+        assert_eq!(labels.get("e\\\"x"), Some("f\\g\nh"));
+    }
+
+    #[test]
     fn rejected_composite_line_leaves_no_pending_series() {
         let input = b"# TYPE h histogram\nh {count:1,sum:1,bucket:[1:1]}\nb 2\n# EOF\n";
         let mut parser = OpenMetrics2Parser::new(input);
@@ -1272,9 +1325,8 @@ mod tests {
 
     /// Parses one native histogram with `fields` after the shared required fields.
     fn native_histogram(fields: &str) -> Result<Option<Entry>, ParseError> {
-        let input = format!(
-            "# TYPE h histogram\nh {{schema:0,zero_threshold:0,zero_count:0,{fields}}}\n# EOF\n"
-        );
+        let input =
+            format!("# TYPE h histogram\nh {{schema:0,zero_threshold:0,{fields}}}\n# EOF\n");
         let mut parser = OpenMetrics2Parser::new(input.as_bytes());
         assert_eq!(parser.next_entry(), Ok(Some(Entry::Type)));
         parser.next_entry()
@@ -1286,36 +1338,49 @@ mod tests {
         let negative = "histogram has a negative observation count";
         let cases = [
             (
-                "count:1.5,sum:1,positive_spans:[0:1],positive_buckets:[-1.5]",
+                "zero_count:0,count:1.5,sum:1,positive_spans:[0:1],positive_buckets:[-1.5]",
                 invalid(negative),
             ),
-            ("count:-1.5,sum:1", invalid(negative)),
+            ("zero_count:0,count:-1.5,sum:1", invalid(negative)),
             (
-                "count:1,sum:1,positive_spans:[0:2],positive_buckets:[2,-1]",
+                "zero_count:0,count:1,sum:1,positive_spans:[0:2],positive_buckets:[2,-1]",
                 invalid("bucket has observation count of -1"),
             ),
             (
-                "count:2,sum:1,positive_spans:[0:1],positive_buckets:[1]",
+                "zero_count:0,count:2,sum:1,positive_spans:[0:1],positive_buckets:[1]",
                 invalid("1 observations found in buckets, but the Count field is 2"),
             ),
             (
-                "count:0,sum:NaN,positive_spans:[0:1],positive_buckets:[1]",
+                "zero_count:0,count:0,sum:NaN,positive_spans:[0:1],positive_buckets:[1]",
                 invalid("1 observations found in buckets, but the Count field is 0"),
             ),
             (
-                "count:2,sum:NaN,positive_spans:[0:1],positive_buckets:[1]",
+                "zero_count:0,count:2,sum:NaN,positive_spans:[0:1],positive_buckets:[1]",
                 Ok(Some(Entry::Histogram)),
             ),
             (
-                "count:2,sum:1,positive_spans:[-2:1,1:1],positive_buckets:[1,1]",
+                "zero_count:0,count:2,sum:1,positive_spans:[-2:1,1:1],positive_buckets:[1,1]",
                 Ok(Some(Entry::Histogram)),
             ),
             (
-                "count:2,sum:1,positive_spans:[0:1,-1:1],positive_buckets:[1,1]",
+                "zero_count:0,count:2,sum:1,positive_spans:[0:1,-1:1],positive_buckets:[1,1]",
                 invalid("span has a negative offset"),
             ),
             (
-                "count:1,sum:1,positive_spans:[0:2],positive_buckets:[1]",
+                "zero_count:0,count:1,sum:1,positive_spans:[0:2],positive_buckets:[1]",
+                invalid("spans need 2 buckets, have 1 buckets"),
+            ),
+            (
+                "zero_count:0,count:1.5,sum:1,negative_spans:[0:1],negative_buckets:[-1.5]",
+                invalid(negative),
+            ),
+            ("zero_count:-1.5,count:1.5,sum:1", invalid(negative)),
+            (
+                "zero_count:0,count:2,sum:1,negative_spans:[0:1,-1:1],negative_buckets:[1,1]",
+                invalid("span has a negative offset"),
+            ),
+            (
+                "zero_count:0,count:1,sum:1,negative_spans:[0:2],negative_buckets:[1]",
                 invalid("spans need 2 buckets, have 1 buckets"),
             ),
         ];
