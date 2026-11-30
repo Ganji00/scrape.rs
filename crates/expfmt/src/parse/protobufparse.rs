@@ -22,7 +22,6 @@ use super::{
     CounterResetHint, Entry, Histogram, HistogramRef, LabelsBuffer, METRIC_NAME_LABEL, MetricType,
     ParseError, Parser, QUANTILE_LABEL, Span,
 };
-use crate::dto;
 
 /// Go's `histogram.CustomBucketsSchema`.
 const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
@@ -45,7 +44,7 @@ pub struct ProtobufParser<'a> {
     pos: usize,
     family: pb::MetricFamily<'a>,
     /// `family.r#type`, or `Counter` like prost's getter when it is not a known type.
-    kind: dto::MetricType,
+    kind: pb::MetricType,
     /// The current metric, decoded by `next_metric`.
     metric: pb::Metric<'a>,
     /// Index into `family.metrics` of the metric after the current one.
@@ -79,7 +78,7 @@ impl<'a> ProtobufParser<'a> {
             input,
             pos: 0,
             family: pb::MetricFamily::default(),
-            kind: dto::MetricType::default(),
+            kind: pb::MetricType::default(),
             metric: pb::Metric::default(),
             next_metric_index: 0,
             state: None,
@@ -122,7 +121,7 @@ impl<'a> ProtobufParser<'a> {
             })?;
         self.pos += varint_len + message.len();
         self.family.decode(message)?;
-        self.kind = dto::MetricType::try_from(self.family.r#type).unwrap_or_default();
+        self.kind = pb::MetricType::from_wire(self.family.r#type).unwrap_or_default();
         self.next_metric_index = 0;
         Ok(true)
     }
@@ -139,14 +138,14 @@ impl<'a> ProtobufParser<'a> {
         Ok(true)
     }
 
-    fn kind(&self) -> dto::MetricType {
+    fn kind(&self) -> pb::MetricType {
         self.kind
     }
 
     fn is_histogram_kind(&self) -> bool {
         matches!(
             self.kind(),
-            dto::MetricType::Histogram | dto::MetricType::GaugeHistogram
+            pb::MetricType::Histogram | pb::MetricType::GaugeHistogram
         )
     }
 
@@ -157,7 +156,7 @@ impl<'a> ProtobufParser<'a> {
 
     /// Go's `getMagicName`.
     fn series_suffix(&self) -> &'static str {
-        if self.kind() != dto::MetricType::Summary {
+        if self.kind() != pb::MetricType::Summary {
             return "";
         }
         match self.field_pos {
@@ -178,7 +177,7 @@ impl<'a> ProtobufParser<'a> {
     }
 
     fn magic_label_value(&mut self) -> Option<(&'static str, f64)> {
-        if self.kind() != dto::MetricType::Summary || self.field_pos < 0 {
+        if self.kind() != pb::MetricType::Summary || self.field_pos < 0 {
             return None;
         }
         let pos = self.field_pos as usize;
@@ -203,7 +202,7 @@ impl<'a> ProtobufParser<'a> {
             self.series_name.push_str(self.family.name);
             self.series_name.push_str(suffix);
         }
-        if self.kind() == dto::MetricType::Summary
+        if self.kind() == pb::MetricType::Summary
             && self.field_pos == -1
             && self.metric.summary.quantile.is_empty()
         {
@@ -266,7 +265,7 @@ impl<'a> ProtobufParser<'a> {
     /// Go's `Histogram`, or Go's `convertToNHCB` for a histogram without native buckets, run
     /// when the parser reaches a histogram.
     fn load_histogram(&mut self) -> Result<(), ParseError> {
-        let counter_reset_hint = if self.kind() == dto::MetricType::GaugeHistogram {
+        let counter_reset_hint = if self.kind() == pb::MetricType::GaugeHistogram {
             CounterResetHint::Gauge
         } else {
             CounterResetHint::Unknown
@@ -329,7 +328,7 @@ impl<'a> ProtobufParser<'a> {
                 offset: family_offset,
             });
         }
-        if dto::MetricType::try_from(self.family.r#type).is_err() {
+        if pb::MetricType::from_wire(self.family.r#type).is_none() {
             return Err(ParseError::InvalidMetricType(
                 self.family.r#type.to_string(),
             ));
@@ -382,7 +381,7 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
                     });
                 }
                 Some(Entry::Series) => {
-                    let is_summary = self.kind() == dto::MetricType::Summary;
+                    let is_summary = self.kind() == pb::MetricType::Summary;
                     if is_summary && !self.fields_done {
                         self.field_pos += 1;
                         self.update_series()?;
@@ -426,12 +425,12 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
 
     fn metric_type(&self) -> (&[u8], MetricType) {
         let metric_type = match self.kind() {
-            dto::MetricType::Counter => MetricType::Counter,
-            dto::MetricType::Gauge => MetricType::Gauge,
-            dto::MetricType::Histogram => MetricType::Histogram,
-            dto::MetricType::GaugeHistogram => MetricType::GaugeHistogram,
-            dto::MetricType::Summary => MetricType::Summary,
-            dto::MetricType::Untyped => MetricType::Unknown,
+            pb::MetricType::Counter => MetricType::Counter,
+            pb::MetricType::Gauge => MetricType::Gauge,
+            pb::MetricType::Histogram => MetricType::Histogram,
+            pb::MetricType::GaugeHistogram => MetricType::GaugeHistogram,
+            pb::MetricType::Summary => MetricType::Summary,
+            pb::MetricType::Untyped => MetricType::Unknown,
         };
         (&self.entry_bytes, metric_type)
     }
@@ -447,10 +446,10 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
     fn series(&self) -> (&[u8], Option<i64>, f64) {
         let metric = &self.metric;
         let value = match self.kind() {
-            dto::MetricType::Counter => metric.counter.value,
-            dto::MetricType::Gauge => metric.gauge,
-            dto::MetricType::Untyped => metric.untyped,
-            dto::MetricType::Summary => {
+            pb::MetricType::Counter => metric.counter.value,
+            pb::MetricType::Gauge => metric.gauge,
+            pb::MetricType::Untyped => metric.untyped,
+            pb::MetricType::Summary => {
                 let summary = &metric.summary;
                 match self.field_pos {
                     -2 => summary.sample_count as f64,
@@ -462,7 +461,7 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
                 }
             }
             // Histograms are only returned as `Entry::Histogram`.
-            dto::MetricType::Histogram | dto::MetricType::GaugeHistogram => 0.0,
+            pb::MetricType::Histogram | pb::MetricType::GaugeHistogram => 0.0,
         };
         (&self.entry_bytes, self.timestamp(), value)
     }
@@ -494,11 +493,11 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
             return None;
         }
         let (exemplar, labels) = match self.kind() {
-            dto::MetricType::Counter => (
+            pb::MetricType::Counter => (
                 self.metric.counter.exemplar?,
                 &self.metric.counter_exemplar_labels,
             ),
-            dto::MetricType::Histogram | dto::MetricType::GaugeHistogram => {
+            pb::MetricType::Histogram | pb::MetricType::GaugeHistogram => {
                 (self.histogram_exemplar()?, &self.metric.exemplar_labels)
             }
             _ => return None,
@@ -516,9 +515,9 @@ impl<'a> Parser<'a> for ProtobufParser<'a> {
     fn start_timestamp(&mut self) -> Option<i64> {
         let metric = &self.metric;
         let start = match self.kind() {
-            dto::MetricType::Counter => metric.counter.start_timestamp,
-            dto::MetricType::Summary => metric.summary.start_timestamp,
-            dto::MetricType::Histogram | dto::MetricType::GaugeHistogram => {
+            pb::MetricType::Counter => metric.counter.start_timestamp,
+            pb::MetricType::Summary => metric.summary.start_timestamp,
+            pb::MetricType::Histogram | pb::MetricType::GaugeHistogram => {
                 metric.histogram.start_timestamp
             }
             _ => None,
@@ -1023,11 +1022,12 @@ fn empty_buckets_here<B: Bucket>(
     count
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dto"))]
 mod tests {
     use prost::Message;
 
     use super::*;
+    use crate::dto;
 
     fn delimited(families: &[dto::MetricFamily]) -> Vec<u8> {
         let mut out = Vec::new();

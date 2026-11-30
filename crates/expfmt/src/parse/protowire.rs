@@ -237,6 +237,33 @@ impl<'a> Reader<'a> {
 }
 
 /// `MetricFamily` without its metrics, which stay encoded until [`Metric::decode`].
+/// `io.prometheus.client.MetricType`, by its wire value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub(super) enum MetricType {
+    #[default]
+    Counter = 0,
+    Gauge = 1,
+    Summary = 2,
+    Untyped = 3,
+    Histogram = 4,
+    GaugeHistogram = 5,
+}
+
+impl MetricType {
+    pub(super) fn from_wire(value: i32) -> Option<Self> {
+        Some(match value {
+            0 => Self::Counter,
+            1 => Self::Gauge,
+            2 => Self::Summary,
+            3 => Self::Untyped,
+            4 => Self::Histogram,
+            5 => Self::GaugeHistogram,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct MetricFamily<'a> {
     pub(super) name: &'a str,
@@ -639,7 +666,7 @@ impl<'a> Metric<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dto"))]
 mod tests {
     use prost::Message;
 

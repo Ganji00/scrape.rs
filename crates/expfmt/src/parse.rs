@@ -24,9 +24,7 @@ mod omlex;
 mod omparse;
 mod promlex;
 mod promparse;
-#[cfg(feature = "dto")]
 mod protobufparse;
-#[cfg(feature = "dto")]
 mod protowire;
 
 pub(crate) use float::parse_go_float;
@@ -35,7 +33,6 @@ pub use omparse::OpenMetricsParser;
 pub(crate) use omparse::{OmScratch, OpenMetricsParserState};
 pub use promparse::PromParser;
 pub(crate) use promparse::{ByteSpan, LabelSpan, PromParserState, unescape_bytes_into};
-#[cfg(feature = "dto")]
 pub use protobufparse::ProtobufParser;
 
 /// Label name under which [`Parser::labels`] stores the metric name.
