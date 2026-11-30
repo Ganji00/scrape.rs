@@ -85,7 +85,6 @@ impl<'a> PendingText<'a> {
 
 /// One flat series of a classic histogram or summary composite value.
 struct PendingSeries<'a> {
-    series: Range<usize>,
     name: PendingText<'a>,
     injected: Option<(&'static str, PendingText<'a>)>,
     value: f64,
@@ -101,6 +100,8 @@ struct Pending<'a> {
     line_labels: Vec<Label<'a>>,
     /// Series names and formatted bounds, which are not in the input.
     text: String,
+    /// Series bytes of the current entry only. Go builds them for every entry up front, which
+    /// lets one line with many labels and buckets use memory of labels times buckets.
     series_bytes: Vec<u8>,
 }
 
@@ -113,22 +114,32 @@ impl<'a> Pending<'a> {
         self.series_bytes.clear();
     }
 
+    /// Moves to the next entry and builds its series bytes with Go's `appendSeriesBytes` identity.
     fn advance(&mut self) -> bool {
-        if self.returned < self.entries.len() {
-            self.returned += 1;
-            return true;
-        }
-        false
+        let Some(entry) = self.entries.get(self.returned) else {
+            return false;
+        };
+        self.returned += 1;
+        self.series_bytes.clear();
+        let text = &self.text;
+        let out = &mut self.series_bytes;
+        merge_labels(
+            self.line_labels
+                .iter()
+                .map(|(label, value)| (label.as_ref(), value.as_ref())),
+            special_labels(&entry.name, &entry.injected, |text_value| {
+                text_value.resolve(text)
+            })
+            .map(|(label, value)| -> (&str, &str) { (label, value) }),
+            |label, value| append_series_label(out, label, value),
+        );
+        true
     }
 
     fn current(&self) -> Option<&PendingSeries<'a>> {
         self.returned
             .checked_sub(1)
             .and_then(|index| self.entries.get(index))
-    }
-
-    fn series_bytes(&self, entry: &PendingSeries<'a>) -> &[u8] {
-        &self.series_bytes[entry.series.clone()]
     }
 
     fn set_line_labels(&mut self, input: &'a [u8], labels: &[LabelSpan]) {
@@ -194,26 +205,13 @@ impl<'a> Pending<'a> {
         PendingText::Arena(start..self.text.len())
     }
 
-    /// Queues a flat series with Go's `appendSeriesBytes` identity.
     fn push(
         &mut self,
         name: PendingText<'a>,
         injected: Option<(&'static str, PendingText<'a>)>,
         value: f64,
     ) {
-        let series_start = self.series_bytes.len();
-        let text = &self.text;
-        let out = &mut self.series_bytes;
-        merge_labels(
-            self.line_labels
-                .iter()
-                .map(|(label, value)| (label.as_ref(), value.as_ref())),
-            special_labels(&name, &injected, |text_value| text_value.resolve(text))
-                .map(|(label, value)| -> (&str, &str) { (label, value) }),
-            |label, value| append_series_label(out, label, value),
-        );
         self.entries.push(PendingSeries {
-            series: series_start..self.series_bytes.len(),
             name,
             injected,
             value,
@@ -757,11 +755,7 @@ impl<'a> Parser<'a> for OpenMetrics2Parser<'a> {
 
     fn series(&self) -> (&[u8], Option<i64>, f64) {
         match self.pending.current() {
-            Some(entry) => (
-                self.pending.series_bytes(entry),
-                self.timestamp,
-                entry.value,
-            ),
+            Some(entry) => (&self.pending.series_bytes, self.timestamp, entry.value),
             None => (self.bytes(self.series), self.timestamp, self.value),
         }
     }
@@ -1421,6 +1415,21 @@ mod tests {
         assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
         assert_eq!(parser.series().0, b"b");
         assert_eq!(parser.series().2, 2.0);
+    }
+
+    #[test]
+    fn composite_keeps_only_the_current_series_bytes() {
+        let input =
+            b"# TYPE h histogram\nh{a=\"x\"} {count:2,sum:1,bucket:[1:1,2:2,+Inf:2]}\n# EOF\n";
+        let mut parser = OpenMetrics2Parser::new(input);
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Type)));
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
+        assert_eq!(parser.series().0, b"h_count\xffa\xffx");
+        assert_eq!(parser.pending.series_bytes.len(), parser.series().0.len());
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
+        assert_eq!(parser.next_entry(), Ok(Some(Entry::Series)));
+        assert_eq!(parser.series().0, b"h_bucket\xffa\xffx\xffle\xff1.0");
+        assert_eq!(parser.pending.series_bytes.len(), parser.series().0.len());
     }
 
     /// Parses one native histogram with `fields` after the shared required fields.
