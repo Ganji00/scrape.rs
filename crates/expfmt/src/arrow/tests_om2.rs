@@ -22,9 +22,8 @@ use arrow_array::{Array, RecordBatch, StringArray};
 use super::*;
 
 /// Every metric type, with classic composite values, `st@` start timestamps, and exemplars.
-/// `rpc_seconds{method="put"}` and `queue` repeat, and merge into one point each, like in
-/// OpenMetrics 1.0 input. `rpc_seconds{method="odd"}` has a `NaN` and an unparsable bound, which
-/// are skipped like in OpenMetrics 1.0.
+/// `rpc_seconds{method="odd"}` has a `NaN` and an unparsable bound, which are skipped like in
+/// OpenMetrics 1.0. Repeated series are covered by `tests_repeated`.
 const OPENMETRICS_2: &str = r#"# HELP requests_total Requests.
 # TYPE requests_total counter
 requests_total{code="200",path="/a"} 5 1700000000 st@1600000000.5 # {trace_id="0102030405060708090a0b0c0d0e0f10",span_id="0102030405060708"} 1 1700000000.25
@@ -38,12 +37,10 @@ latency{job="a"} {count:10,sum:4.5,quantile:[0.5:1,0.9:2,+Inf:3]} 1700000000 st@
 latency{job="b"} {count:0,sum:0,quantile:[]}
 # TYPE rpc_seconds histogram
 rpc_seconds{method="get"} {count:4,sum:9,bucket:[0.1:1,0.5:1,1:3,+Inf:4]} 1700000000 st@1600000000 # {span_id="0102030405060708"} 0.3 1700000000.5 # {z="1",method="x"} 0.4 1700000000.6
-rpc_seconds{method="put"} {count:0,sum:0,bucket:[+Inf:0]} st@1600000002
-rpc_seconds{method="put"} {count:1,sum:1,bucket:[+Inf:1]}
+rpc_seconds{method="put"} {count:1,sum:1,bucket:[+Inf:1]} st@1600000002
 rpc_seconds{method="odd"} {count:2,sum:1,bucket:[NaN:0,bad:0,1:1,+Inf:2]}
 # TYPE queue gaugehistogram
 queue {gcount:3,gsum:2,bucket:[1:1,+Inf:3]} 1700000000
-queue {gcount:5,gsum:6,bucket:[2:2,+Inf:4]} 1700000001
 # TYPE build_info info
 build_info{version="1.0"} 1
 # TYPE feature stateset
@@ -83,13 +80,10 @@ rpc_seconds_bucket{method="get",le="0.5"} 1 1700000000 # {z="1",method="x"} 0.4 
 rpc_seconds_bucket{method="get",le="1"} 3 1700000000
 rpc_seconds_bucket{method="get",le="+Inf"} 4 1700000000
 rpc_seconds_created{method="get"} 1600000000
-rpc_seconds_count{method="put"} 0
-rpc_seconds_sum{method="put"} 0
-rpc_seconds_bucket{method="put",le="+Inf"} 0
-rpc_seconds_created{method="put"} 1600000002
 rpc_seconds_count{method="put"} 1
 rpc_seconds_sum{method="put"} 1
 rpc_seconds_bucket{method="put",le="+Inf"} 1
+rpc_seconds_created{method="put"} 1600000002
 rpc_seconds_count{method="odd"} 2
 rpc_seconds_sum{method="odd"} 1
 rpc_seconds_bucket{method="odd",le="NaN"} 0
@@ -101,10 +95,6 @@ queue_gcount 3 1700000000
 queue_gsum 2 1700000000
 queue_bucket{le="1"} 1 1700000000
 queue_bucket{le="+Inf"} 3 1700000000
-queue_gcount 5 1700000001
-queue_gsum 6 1700000001
-queue_bucket{le="2"} 2 1700000001
-queue_bucket{le="+Inf"} 4 1700000001
 # TYPE build_info info
 build_info{version="1.0"} 1
 # TYPE feature stateset
