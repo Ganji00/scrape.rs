@@ -14,8 +14,10 @@
 //! Decoding OpenMetrics 2.0 text with [`ArrowDecoder`].
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, TimestampNanosecondType, UInt16Type};
-use arrow_array::{Array, RecordBatch};
+use arrow_array::types::{
+    Float64Type, Int32Type, TimestampNanosecondType, UInt16Type, UInt32Type, UInt64Type,
+};
+use arrow_array::{Array, RecordBatch, StringArray};
 
 use super::*;
 
@@ -584,16 +586,404 @@ fn parser_state_is_reused_across_scrapes() {
     assert_eq!(dec.om2_state.retained_memory_bytes(), kept);
 }
 
-// TODO(#22): Replace with native histogram decoding.
 #[test]
-fn native_histograms_are_not_decoded_yet() {
+fn float_histograms_are_dropped_after_their_labels_are_checked() {
+    let float = |labels: &str| {
+        format!(
+            "# TYPE f histogram\n\
+             f{{{labels}}} {{count:2.5,sum:1,schema:0,zero_threshold:0,zero_count:0.5,\
+             positive_spans:[0:1],positive_buckets:[2.0]}}\n"
+        )
+    };
+    let opts = DecodeOptions::default();
+    let records = decode(&format!("{}# EOF\n", float("a=\"1\"")), &opts).unwrap();
+    assert!(records.is_empty());
+    for (input, expected) in [
+        (
+            format!("{}# EOF\n", float("a=\"1\",a=\"2\"")),
+            r#"duplicate or reserved label "a" on metric "f""#,
+        ),
+        (
+            format!("{}# EOF\n", float("__name__=\"x\"")),
+            r#"duplicate or reserved label "__name__" on metric "f""#,
+        ),
+        // A dropped point still counts as a sample of its family.
+        (
+            format!("{}# HELP f Late.\n# EOF\n", float("a=\"1\"")),
+            r#"second HELP line for metric name "f", or HELP reported after samples"#,
+        ),
+    ] {
+        assert_eq!(
+            decode(&input, &opts).unwrap_err().to_string(),
+            expected,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn mixed_family_lists_the_exponential_row_first() {
     let input = "# TYPE h histogram\n\
-        h {count:1,sum:1,schema:0,zero_threshold:0,zero_count:1}\n\
+        h{a=\"1\"} {count:1,sum:1,bucket:[+Inf:1]}\n\
+        h{a=\"2\"} {count:1,sum:1,schema:0,zero_threshold:0,zero_count:1}\n\
         # EOF\n";
+    let records = decode(input, &DecodeOptions::default()).unwrap();
+    let metrics = records.univariate_metrics().unwrap();
+    let types = metrics.column_by_name("metric_type").unwrap();
     assert_eq!(
-        decode(input, &DecodeOptions::default())
+        types
+            .as_primitive::<arrow_array::types::UInt8Type>()
+            .values()
+            .to_vec(),
+        [4, 3]
+    );
+    assert_eq!(records.histogram_data_points().unwrap().num_rows(), 1);
+    assert_eq!(records.exp_histogram_data_points().unwrap().num_rows(), 1);
+
+    // The staged classic point counts against the chunk size.
+    let opts = DecodeOptions::default().with_max_data_points_per_batch(1);
+    let chunks: Vec<_> = ArrowDecoder::new()
+        .decode_stream(input.as_bytes(), &Format::OPEN_METRICS_2_0_0, &opts)
+        .map(|chunk| chunk.unwrap().num_data_points())
+        .collect();
+    assert_eq!(chunks, [1, 1]);
+}
+
+#[test]
+fn native_point_after_a_classic_one_counts_both_rows() {
+    // One gauge row and two rows per family put the classic row of the last family at index
+    // 65,535 and its exponential row past the `u16` limit.
+    let mut input = String::from("g 1\n");
+    for family in 0..MAX_METRICS_PER_BATCH / 2 {
+        input.push_str(&format!(
+            "# TYPE h{family} histogram\n\
+             h{family}{{a=\"1\"}} {{count:1,sum:1,bucket:[+Inf:1]}}\n\
+             h{family}{{a=\"2\"}} {{count:1,sum:1,schema:0,zero_threshold:0,zero_count:1}}\n"
+        ));
+    }
+    input.push_str("# EOF\n");
+    let opts = DecodeOptions::default().with_max_data_points_per_batch(usize::MAX);
+    let chunks: Vec<_> = ArrowDecoder::new()
+        .decode_stream(input.as_bytes(), &Format::OPEN_METRICS_2_0_0, &opts)
+        .map(|chunk| {
+            let chunk = chunk.unwrap();
+            (chunk.num_metrics(), chunk.num_data_points())
+        })
+        .collect();
+    assert_eq!(
+        chunks,
+        [(MAX_METRICS_PER_BATCH, MAX_METRICS_PER_BATCH), (1, 1)]
+    );
+}
+
+#[test]
+fn native_split_flushes_tracked_classic_points() {
+    let classic = |a: u8| format!("h{{a=\"{a}\"}} {{count:1,sum:1,bucket:[+Inf:1]}}\n");
+    let native = "h{a=\"2\"} {count:1,sum:1,schema:0,zero_threshold:0,zero_count:1}\n";
+    let scrape = |first: &str| {
+        format!(
+            "# TYPE h histogram\n{first}{}{}{native}# EOF\n",
+            classic(3),
+            classic(4)
+        )
+    };
+    // The native line starts a new chunk after the classic points of `a="3"` and `a="4"`.
+    let opts = DecodeOptions::default().with_max_data_points_per_batch(2);
+    let mut dec = ArrowDecoder::new();
+    let mut tracker = StalenessTracker::new();
+    let mut chunks = Vec::new();
+    for input in [scrape(&classic(1)), scrape("")] {
+        chunks = dec
+            .decode_stream_with_staleness(
+                input.as_bytes(),
+                &Format::OPEN_METRICS_2_0_0,
+                &opts,
+                &mut tracker,
+            )
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    }
+    // Only `a="1"` goes stale, on the classic row of the last chunk.
+    let last = chunks.last().unwrap();
+    let points = last.histogram_data_points().unwrap();
+    assert_eq!(points.num_rows(), 1);
+    let flags = points.column_by_name("flags").unwrap();
+    assert_eq!(
+        flags
+            .as_primitive::<arrow_array::types::UInt32Type>()
+            .value(0),
+        DATA_POINT_FLAG_NO_RECORDED_VALUE
+    );
+    let parent = points.column_by_name("parent_id").unwrap();
+    let parent = parent.as_primitive::<UInt16Type>().value(0);
+    let types = last.univariate_metrics().unwrap();
+    let types = types.column_by_name("metric_type").unwrap();
+    assert_eq!(
+        types
+            .as_primitive::<arrow_array::types::UInt8Type>()
+            .value(usize::from(parent)),
+        3
+    );
+}
+
+fn u64s(batch: &RecordBatch, column: &str) -> Vec<u64> {
+    let array = batch.column_by_name(column).unwrap();
+    array.as_primitive::<UInt64Type>().values().to_vec()
+}
+
+/// Values of a plain or dictionary-encoded string column.
+pub(super) fn strings(batch: &RecordBatch, column: &str) -> Vec<String> {
+    let array = batch.column_by_name(column).unwrap();
+    if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+        return (0..array.len())
+            .map(|i| array.value(i).to_owned())
+            .collect();
+    }
+    let dictionary = array.as_any_dictionary();
+    let values = dictionary
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    dictionary
+        .normalized_keys()
+        .into_iter()
+        .map(|key| values.value(key).to_owned())
+        .collect()
+}
+
+/// The offsets and dense bucket counts of the `positive` or `negative` side of each point.
+fn exp_side(batch: &RecordBatch, side: &str) -> (Vec<i32>, Vec<Vec<u64>>) {
+    let side = batch.column_by_name(side).unwrap().as_struct();
+    let offsets = side.column_by_name("offset").unwrap();
+    let counts = side
+        .column_by_name("bucket_counts")
+        .unwrap()
+        .as_list::<i32>();
+    let counts = (0..counts.len())
+        .map(|i| {
+            let row = counts.value(i);
+            row.as_primitive::<UInt64Type>().values().to_vec()
+        })
+        .collect();
+    (
+        offsets.as_primitive::<Int32Type>().values().to_vec(),
+        counts,
+    )
+}
+
+#[test]
+fn native_histograms_become_exponential_points() {
+    let input = "# TYPE h histogram\n\
+        h{a=\"1\"} {count:11,sum:12.5,schema:3,zero_threshold:1e-128,zero_count:1,\
+        negative_spans:[0:1],negative_buckets:[4],positive_spans:[-1:2,2:1],positive_buckets:[2,3,1]} \
+        1700000000 st@1600000000 # {trace_id=\"0102030405060708090a0b0c0d0e0f10\",user=\"y\"} 0.3 1700000000.001\n\
+        h{a=\"2\"} {count:1,sum:2.5,schema:0,zero_threshold:1e-128,zero_count:1}\n\
+        # EOF\n";
+    let opts = DecodeOptions::default().with_track_timestamps_staleness(true);
+    let mut dec = ArrowDecoder::new();
+    let mut tracker = StalenessTracker::new();
+    let records = dec
+        .decode_with_staleness(
+            input.as_bytes(),
+            &Format::OPEN_METRICS_2_0_0,
+            &opts,
+            &mut tracker,
+        )
+        .unwrap();
+    let points = records.exp_histogram_data_points().unwrap();
+    assert_eq!(u64s(points, "count"), [11, 1]);
+    assert_eq!(f64s(points, "sum"), [12.5, 2.5]);
+    assert_eq!(u64s(points, "zero_count"), [1, 1]);
+    let scale = points.column_by_name("scale").unwrap();
+    assert_eq!(scale.as_primitive::<Int32Type>().values(), &[3, 0]);
+    assert_eq!(
+        timestamps(points, "start_time_unix_nano"),
+        [Some(1_600_000_000_000_000_000), None]
+    );
+    assert_eq!(
+        timestamps(points, "time_unix_nano"),
+        [Some(1_700_000_000_000_000_000), None]
+    );
+    // Prometheus bucket index i is OTel index i - 1.
+    assert_eq!(
+        exp_side(points, "positive"),
+        (vec![-2, 0], vec![vec![2, 3, 0, 0, 1], vec![]])
+    );
+    assert_eq!(
+        exp_side(points, "negative"),
+        (vec![-1, 0], vec![vec![4], vec![]])
+    );
+    let exemplars = records.exp_histogram_dp_exemplars().unwrap();
+    assert_eq!(f64s(exemplars, "double_value"), [0.3]);
+    assert_eq!(
+        timestamps(exemplars, "time_unix_nano"),
+        [Some(1_700_000_000_001_000_000)]
+    );
+    let trace_id = exemplars.column_by_name("trace_id").unwrap();
+    assert_eq!(
+        trace_id.as_fixed_size_binary().value(0),
+        (1..=16).collect::<Vec<u8>>()
+    );
+    assert_eq!(
+        records
+            .exp_histogram_dp_exemplar_attrs()
+            .unwrap()
+            .num_rows(),
+        1
+    );
+    assert_eq!(records.exp_histogram_dp_attrs().unwrap().num_rows(), 2);
+
+    // Both series disappear, so both get a stale exponential point with no values.
+    let stale = dec
+        .decode_with_staleness(b"# EOF\n", &Format::OPEN_METRICS_2_0_0, &opts, &mut tracker)
+        .unwrap();
+    let points = stale.exp_histogram_data_points().unwrap();
+    let flags = points.column_by_name("flags").unwrap();
+    assert_eq!(
+        flags.as_primitive::<UInt32Type>().values(),
+        &[DATA_POINT_FLAG_NO_RECORDED_VALUE; 2]
+    );
+    assert_eq!(u64s(points, "count"), [0, 0]);
+    assert_eq!(points.column_by_name("sum").unwrap().null_count(), 2);
+}
+
+#[test]
+fn native_timestamps_out_of_range() {
+    let native = "{count:1,sum:1,schema:0,zero_threshold:0,zero_count:1}";
+    let opts = DecodeOptions::default();
+    // `st@0` is unset, like in Go, and so is a start timestamp past the `i64` nanosecond range.
+    let input = format!(
+        "# TYPE h histogram\nh{{a=\"0\"}} {native} st@0\nh{{a=\"1\"}} {native} st@9300000000\n# EOF\n"
+    );
+    let records = decode(&input, &opts).unwrap();
+    let points = records.exp_histogram_data_points().unwrap();
+    assert_eq!(points.num_rows(), 2);
+    // No point has a start time, so the column is left out.
+    assert!(points.column_by_name("start_time_unix_nano").is_none());
+    for line in [
+        format!("h {native} 9300000000"),
+        format!("h {native} # {{a=\"1\"}} 1 9300000000"),
+    ] {
+        let input = format!("# TYPE h histogram\n{line}\n# EOF\n");
+        assert_eq!(
+            decode(&input, &opts).unwrap_err().to_string(),
+            "timestamp 9300000000000 ms overflows i64 nanoseconds",
+            "{line}"
+        );
+    }
+
+    // As SPEC says, an invalid point that starts a new chunk fails without the finished one.
+    let input = format!(
+        "# TYPE h histogram\nh{{a=\"1\"}} {native}\nh{{b=\"1\",b=\"2\"}} {native}\n# EOF\n"
+    );
+    let errors: Vec<_> = decode_stream(&input, &opts.with_max_data_points_per_batch(1))
+        .iter()
+        .map(|result| result.as_ref().map(|_| ()).map_err(ToString::to_string))
+        .collect();
+    assert_eq!(
+        errors,
+        [Err(
+            r#"duplicate or reserved label "b" on metric "h""#.to_owned()
+        )]
+    );
+}
+
+#[test]
+fn native_family_fills_the_u16_metric_limit() {
+    // 65,535 one-point families, then a family with two native points takes the last row, and
+    // the next family starts a new chunk.
+    let native = "{count:1,sum:1,schema:0,zero_threshold:0,zero_count:1}";
+    let mut input = String::new();
+    for family in 0..MAX_METRICS_PER_BATCH {
+        input.push_str(&format!("# TYPE h{family} histogram\nh{family} {native}\n"));
+    }
+    let last = MAX_METRICS_PER_BATCH - 1;
+    input.push_str(&format!("h{last}{{a=\"2\"}} {native}\n"));
+    input.push_str(&format!("# TYPE next histogram\nnext {native}\n# EOF\n"));
+    let opts = DecodeOptions::default().with_max_data_points_per_batch(usize::MAX);
+    let chunks: Vec<_> = decode_stream(&input, &opts)
+        .into_iter()
+        .map(|chunk| {
+            let chunk = chunk.unwrap();
+            (chunk.num_metrics(), chunk.num_data_points())
+        })
+        .collect();
+    assert_eq!(
+        chunks,
+        [(MAX_METRICS_PER_BATCH, MAX_METRICS_PER_BATCH + 1), (1, 1)]
+    );
+}
+
+#[test]
+fn exemplar_labels_are_sorted_and_checked_for_duplicates() {
+    let native = "{count:1,sum:1,schema:0,zero_threshold:0,zero_count:1}";
+    // `a` is interned before `z`, so the first exemplar's labels come out of key order and get
+    // sorted. Its `span_id` goes to the span ID column.
+    let input = format!(
+        "# TYPE h histogram\nh{{a=\"1\"}} {native} \
+        # {{z=\"1\",span_id=\"0102030405060708\",a=\"x\"}} 1 1 # {{b=\"y\"}} 2 2\n# EOF\n"
+    );
+    let records = decode(&input, &DecodeOptions::default()).unwrap();
+    let exemplars = records.exp_histogram_dp_exemplars().unwrap();
+    let span_id = exemplars.column_by_name("span_id").unwrap();
+    assert_eq!(
+        span_id.as_fixed_size_binary().value(0),
+        (1..=8).collect::<Vec<u8>>()
+    );
+    let attrs = records.exp_histogram_dp_exemplar_attrs().unwrap();
+    let parents = attrs.column_by_name("parent_id").unwrap();
+    assert_eq!(parents.as_primitive::<UInt32Type>().values(), &[0, 0, 1]);
+    assert_eq!(strings(attrs, "key"), ["a", "z", "b"]);
+    assert_eq!(strings(attrs, "str"), ["x", "1", "y"]);
+
+    // Only the sort finds a duplicate label that isn't next to its first use.
+    let input =
+        format!("# TYPE h histogram\nh {native} # {{a=\"1\",z=\"2\",a=\"3\"}} 1 1\n# EOF\n");
+    assert_eq!(
+        decode(&input, &DecodeOptions::default())
             .unwrap_err()
             .to_string(),
-        "unsupported exposition format: OpenMetrics 2.0 native histograms"
+        r#"duplicate or reserved label "a" on metric "h""#
     );
+}
+
+#[test]
+fn stale_point_goes_on_the_row_of_a_timed_native_point() {
+    // Without `track_timestamps_staleness`, a native point with a timestamp isn't tracked, but its
+    // family row still takes the stale point of a series that disappeared from the family.
+    let native = "{count:1,sum:1,schema:0,zero_threshold:0,zero_count:1}";
+    let opts = DecodeOptions::default().with_track_timestamps_staleness(false);
+    let mut dec = ArrowDecoder::new();
+    let mut tracker = StalenessTracker::new();
+    for (input, flags) in [
+        (
+            format!(
+                "# TYPE h histogram\nh{{a=\"untimed\"}} {native}\nh{{a=\"timed\"}} {native} 1700000000\n# EOF\n"
+            ),
+            None,
+        ),
+        (
+            format!("# TYPE h histogram\nh{{a=\"timed\"}} {native} 1700000001\n# EOF\n"),
+            Some(vec![0, DATA_POINT_FLAG_NO_RECORDED_VALUE]),
+        ),
+    ] {
+        let records = dec
+            .decode_with_staleness(
+                input.as_bytes(),
+                &Format::OPEN_METRICS_2_0_0,
+                &opts,
+                &mut tracker,
+            )
+            .unwrap();
+        assert_eq!(records.num_metrics(), 1, "{input}");
+        let points = records.exp_histogram_data_points().unwrap();
+        let column = points.column_by_name("flags");
+        assert_eq!(
+            column.map(|flags| flags.as_primitive::<UInt32Type>().values().to_vec()),
+            flags
+        );
+        let parents = points.column_by_name("parent_id").unwrap();
+        assert_eq!(parents.as_primitive::<UInt16Type>().values(), &[0, 0]);
+    }
 }
