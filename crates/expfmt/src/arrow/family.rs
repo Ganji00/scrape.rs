@@ -503,7 +503,6 @@ impl FamilyAssembly {
         self.groups.is_empty()
     }
 
-    #[inline]
     pub(super) fn staged_group(&mut self, attrs: &[(u32, u32)]) -> Option<usize> {
         if self.groups.is_empty() {
             return None;
@@ -528,7 +527,6 @@ impl FamilyAssembly {
     /// find first.
     ///
     /// [scrape_append_v2.go#L250-L251]: https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape_append_v2.go#L250-L251
-    #[inline]
     pub(super) fn claim_point(
         &mut self,
         attrs: &[(u32, u32)],
@@ -542,7 +540,6 @@ impl FamilyAssembly {
         }
     }
 
-    #[inline]
     pub(super) fn repeats_point(
         &self,
         idx: usize,
@@ -553,7 +550,6 @@ impl FamilyAssembly {
     }
 
     /// `Err` holds the hash and the vacant slot for a new group.
-    #[inline]
     fn lookup_group(&mut self, attrs: &[(u32, u32)]) -> Result<usize, (u64, usize)> {
         if let Some(last_idx) = self.last_group_idx
             && last_idx < self.groups.len()
@@ -583,7 +579,6 @@ impl FamilyAssembly {
         }
     }
 
-    #[inline]
     fn group_attrs_of(&self, idx: usize) -> &[(u32, u32)] {
         let g = self.groups[idx];
         let start = g.attr_start as usize;
@@ -610,7 +605,6 @@ impl FamilyAssembly {
 
     /// The new group takes over the table slot of `prev`, so the table grows per series, not per
     /// point.
-    #[cold]
     fn start_next_point(&mut self, attrs: &[(u32, u32)], prev: usize) -> usize {
         let idx = self.groups.len();
         let PendingDpGroup {
