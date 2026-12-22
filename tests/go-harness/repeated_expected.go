@@ -36,6 +36,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/scrape"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/teststorage"
 )
 
@@ -50,8 +51,8 @@ var repeatedFormats = []struct {
 // writeRepeatedExpected copies the inputs in testdata/repeated, scrapes each one once with the
 // pinned scrape.Manager into a real TSDB, and writes the samples the TSDB kept to
 // <input>.expected. Those files are the reference for how a repeated series is deduplicated:
-// part of it happens in the scrape loop (scrape.go#L1933-L1934) and part in the TSDB commit, so
-// the harness runs both instead of copying either rule. Each line is
+// part of it happens in the scrape loop (scrape_append_v2.go#L250-L251) and part in the TSDB
+// commit, so the harness runs both instead of copying either rule. Each line is
 // `name{labels} timestamp value` without the job and instance labels, and labels are left out
 // when there are none.
 func writeRepeatedExpected(outRoot string) ([]string, error) {
@@ -101,36 +102,36 @@ func writeRepeatedCase(outRoot, rel string) (string, error) {
 // firstScrapeAppendable commits only the first scrape, so later scrapes and the staleness
 // markers written on stop never change what the TSDB holds.
 type firstScrapeAppendable struct {
-	storage.Appendable
+	storage.AppendableV2
 	used      atomic.Bool
 	committed chan error
 }
 
-func (a *firstScrapeAppendable) Appender(ctx context.Context) storage.Appender {
+func (a *firstScrapeAppendable) AppenderV2(ctx context.Context) storage.AppenderV2 {
 	if a.used.Swap(true) {
-		return rollbackAppender{a.Appendable.Appender(ctx)}
+		return rollbackAppender{a.AppendableV2.AppenderV2(ctx)}
 	}
-	return &signalingAppender{Appender: a.Appendable.Appender(ctx), committed: a.committed}
+	return &signalingAppender{AppenderV2: a.AppendableV2.AppenderV2(ctx), committed: a.committed}
 }
 
 type signalingAppender struct {
-	storage.Appender
+	storage.AppenderV2
 	committed chan error
 }
 
 func (a *signalingAppender) Commit() error {
-	err := a.Appender.Commit()
+	err := a.AppenderV2.Commit()
 	a.committed <- err
 	return err
 }
 
 func (a *signalingAppender) Rollback() error {
-	err := a.Appender.Rollback()
+	err := a.AppenderV2.Rollback()
 	a.committed <- errors.Join(errors.New("first scrape rolled back"), err)
 	return err
 }
 
-type rollbackAppender struct{ storage.Appender }
+type rollbackAppender struct{ storage.AppenderV2 }
 
 func (a rollbackAppender) Commit() error { return a.Rollback() }
 
@@ -153,7 +154,7 @@ func scrapeOnceIntoTSDB(protocol, contentType string, body []byte) (string, erro
 		return "", err
 	}
 	defer st.Close()
-	app := &firstScrapeAppendable{Appendable: st, committed: make(chan error, 1)}
+	app := &firstScrapeAppendable{AppendableV2: st, committed: make(chan error, 1)}
 
 	cfg, err := config.Load(fmt.Sprintf(`
 global:
@@ -168,7 +169,7 @@ scrape_configs:
 		return "", err
 	}
 	opts := &scrape.Options{EnableOpenMetrics2: true, DiscoveryReloadOnStartup: true}
-	m, err := scrape.NewManager(opts, nil, nil, app, nil, prometheus.NewRegistry())
+	m, err := scrape.NewManager(opts, nil, nil, nil, app, prometheus.NewRegistry())
 	if err != nil {
 		return "", err
 	}
@@ -211,9 +212,15 @@ func renderTSDB(st storage.Queryable) (string, error) {
 	for set.Next() {
 		series := set.At()
 		it := series.Iterator(nil)
-		for it.Next() != 0 {
+		for vt := it.Next(); vt != chunkenc.ValNone; vt = it.Next() {
+			if vt != chunkenc.ValFloat {
+				return "", fmt.Errorf("%s: unsupported sample type %s", series.Labels(), vt)
+			}
 			t, v := it.At()
 			if series.Labels().Get(model.MetricNameLabel) == "up" {
+				if v != 1 {
+					return "", fmt.Errorf("scrape failed: up is %v", v)
+				}
 				defaultTS = t
 			}
 			samples = append(samples, sample{series.Labels(), t, v})
