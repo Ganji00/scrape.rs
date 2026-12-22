@@ -523,11 +523,11 @@ impl FamilyAssembly {
     /// repeats the series' latest point and must be dropped.
     ///
     /// Go's scrape loop drops a line without a timestamp when it already stored a sample of the
-    /// series, at any timestamp ([scrape.go#L1933-L1934]), and its TSDB keeps the first sample at
-    /// a timestamp. A new timestamp starts a new group, which later lines of the series find
-    /// first.
+    /// series, at any timestamp ([scrape_append_v2.go#L250-L251]), and its TSDB keeps the first
+    /// sample at a timestamp. A new timestamp starts a new group, which later lines of the series
+    /// find first.
     ///
-    /// [scrape.go#L1933-L1934]: https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape.go#L1933-L1934
+    /// [scrape_append_v2.go#L250-L251]: https://github.com/prometheus/prometheus/blob/v0.315.1/scrape/scrape_append_v2.go#L250-L251
     #[inline]
     pub(super) fn claim_point(
         &mut self,

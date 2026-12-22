@@ -123,7 +123,7 @@ fn decode_om1(input: &str, opts: &DecodeOptions) -> OtapMetricRecords {
 
 /// Decodes `input` with a budget of one entry per step, so the parser state goes through the
 /// cursor after every entry.
-fn decode_steps(
+pub(super) fn decode_steps(
     dec: &mut ArrowDecoder,
     input: &str,
     opts: &DecodeOptions,
@@ -161,12 +161,12 @@ fn without_some_series(input: &str) -> String {
         .collect()
 }
 
-fn f64s(batch: &RecordBatch, column: &str) -> Vec<f64> {
+pub(super) fn f64s(batch: &RecordBatch, column: &str) -> Vec<f64> {
     let array = batch.column_by_name(column).unwrap();
     array.as_primitive::<Float64Type>().values().to_vec()
 }
 
-fn timestamps(batch: &RecordBatch, column: &str) -> Vec<Option<i64>> {
+pub(super) fn timestamps(batch: &RecordBatch, column: &str) -> Vec<Option<i64>> {
     let array = batch.column_by_name(column).unwrap();
     let array = array.as_primitive::<TimestampNanosecondType>();
     (0..array.len())
@@ -716,7 +716,7 @@ fn native_split_flushes_tracked_classic_points() {
     );
 }
 
-fn u64s(batch: &RecordBatch, column: &str) -> Vec<u64> {
+pub(super) fn u64s(batch: &RecordBatch, column: &str) -> Vec<u64> {
     let array = batch.column_by_name(column).unwrap();
     array.as_primitive::<UInt64Type>().values().to_vec()
 }

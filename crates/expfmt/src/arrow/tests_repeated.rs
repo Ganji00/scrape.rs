@@ -24,7 +24,7 @@ use arrow_array::types::{
 use arrow_array::{Array, RecordBatch};
 
 use super::schema::{OTAP_METRIC_TYPE_HISTOGRAM, OTAP_METRIC_TYPE_SUMMARY};
-use super::tests_om2::strings;
+use super::tests_om2::{decode_steps, f64s, strings, timestamps, u64s};
 use super::*;
 
 /// Scrape time the decoder stamps on samples without a timestamp. The harness writes those
@@ -396,7 +396,14 @@ fn repeated_series_keep_what_go_keeps() {
             let opts = opts.with_max_data_points_per_batch(max_data_points);
             let mut streamed: Vec<_> = ArrowDecoder::new()
                 .decode_stream(&input, &format_for(&name), &opts)
-                .flat_map(|chunk| go_samples(&chunk.unwrap()))
+                .flat_map(|chunk| {
+                    let chunk = chunk.unwrap();
+                    assert!(
+                        (1..=max_data_points).contains(&chunk.num_data_points()),
+                        "{name} max_data_points={max_data_points}"
+                    );
+                    go_samples(&chunk)
+                })
                 .collect();
             streamed.sort();
             assert_eq!(
@@ -404,5 +411,95 @@ fn repeated_series_keep_what_go_keeps() {
                 "{name} max_data_points={max_data_points}"
             );
         }
+    }
+}
+
+#[test]
+fn line_without_timestamp_is_at_the_default_timestamp() {
+    // The Go fixtures cannot cover this, because Go's default timestamp is the scrape time.
+    let input = b"# TYPE h histogram\n\
+        h {count:3,sum:2,bucket:[+Inf:3]}\n\
+        h {count:5,sum:6,bucket:[+Inf:5]} 1800000000\n\
+        # EOF\n";
+    let opts = DecodeOptions::default();
+    let counts =
+        |records: &OtapMetricRecords| u64s(records.histogram_data_points().unwrap(), "count");
+    for (opts, expected) in [
+        (opts.with_timestamp_ms(DEFAULT_TIMESTAMP_MS), &[3][..]),
+        (opts.with_timestamp_ms(DEFAULT_TIMESTAMP_MS + 1), &[3, 5]),
+        (opts, &[3, 5]),
+    ] {
+        let records = ArrowDecoder::new()
+            .decode(input, &Format::OPEN_METRICS_2_0_0, &opts)
+            .unwrap();
+        assert_eq!(counts(&records), expected, "{opts:?}");
+
+        let streamed: Vec<_> = ArrowDecoder::new()
+            .decode_stream(
+                input,
+                &Format::OPEN_METRICS_2_0_0,
+                &opts.with_max_data_points_per_batch(1),
+            )
+            .map(|chunk| counts(&chunk.unwrap()))
+            .collect();
+        let expected: Vec<_> = expected.iter().map(|&count| vec![count]).collect();
+        assert_eq!(streamed, expected, "{opts:?}");
+    }
+}
+
+#[test]
+fn repeat_changes_nothing_and_new_timestamp_keeps_its_own_data() {
+    let input = "# TYPE h histogram\n\
+        h {count:3,sum:2,bucket:[+Inf:3]} 1700000000 st@1600000000 # {} 0.5 1700000000\n\
+        h {count:5,sum:6,bucket:[+Inf:5]} 1700000000 st@1500000000 # {} 0.6 1700000000\n\
+        h {count:7,sum:8,bucket:[+Inf:7]} 1700000001 st@1650000000 # {} 0.7 1700000001\n\
+        # EOF\n";
+    // The count, start time, and exemplar values of each point.
+    let points = |records: &OtapMetricRecords| -> Vec<_> {
+        let points = records.histogram_data_points().unwrap();
+        let exemplars = records.histogram_dp_exemplars().unwrap();
+        let parents = exemplars.column_by_name("parent_id").unwrap();
+        let parents = parents.as_primitive::<UInt32Type>().values();
+        let values = f64s(exemplars, "double_value");
+        ids(points)
+            .into_iter()
+            .zip(u64s(points, "count"))
+            .zip(timestamps(points, "start_time_unix_nano"))
+            .map(|((id, count), start)| {
+                let exemplars = parents.iter().zip(&values);
+                let exemplars = exemplars.filter(|(parent, _)| **parent == id);
+                (count, start, exemplars.map(|(_, value)| *value).collect())
+            })
+            .collect()
+    };
+    let first = (3, Some(1_600_000_000_000_000_000), vec![0.5]);
+    let second = (7, Some(1_650_000_000_000_000_000), vec![0.7]);
+
+    let opts = DecodeOptions::default()
+        .with_timestamp_ms(DEFAULT_TIMESTAMP_MS)
+        .with_track_timestamps_staleness(true);
+    let mut dec = ArrowDecoder::new();
+    let records = dec
+        .decode(input.as_bytes(), &Format::OPEN_METRICS_2_0_0, &opts)
+        .unwrap();
+    assert_eq!(points(&records), [first.clone(), second.clone()]);
+
+    for (max_data_points, expected) in [
+        (1, vec![vec![first.clone()], vec![second.clone()]]),
+        (2, vec![vec![first, second]]),
+    ] {
+        let opts = opts.with_max_data_points_per_batch(max_data_points);
+        let chunks = decode_steps(&mut dec, input, &opts, None);
+        assert_eq!(chunks.iter().map(points).collect::<Vec<_>>(), expected);
+
+        let mut tracker = StalenessTracker::new();
+        let chunks = decode_steps(&mut dec, input, &opts, Some(&mut tracker));
+        assert_eq!(chunks.iter().map(points).collect::<Vec<_>>(), expected);
+        assert_eq!(tracker.active_series_len(), 1);
+
+        let stale = decode_steps(&mut dec, "# EOF\n", &opts, Some(&mut tracker));
+        let stale: Vec<_> = stale.iter().map(|c| c.num_data_points()).collect();
+        assert_eq!(stale, [1]);
+        assert!(tracker.is_empty());
     }
 }
