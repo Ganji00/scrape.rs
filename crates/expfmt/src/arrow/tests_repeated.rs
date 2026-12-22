@@ -31,28 +31,59 @@ use super::*;
 /// samples as `default`.
 const DEFAULT_TIMESTAMP_MS: i64 = 1_800_000_000_000;
 
-/// Cases where the decoder differs from Go for now, and why. Each later fix removes its case.
-const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
-    (
-        "om1_histogram_new_ts.om.txt",
-        "TODO(#94): OpenMetrics 1.0 classic histograms merge repeated points",
-    ),
-    (
-        "om1_histogram_same_ts.om.txt",
-        "TODO(#94): OpenMetrics 1.0 classic histograms merge repeated points",
-    ),
-    (
-        "prom_counter_no_ts.prom.txt",
-        "TODO(#94): repeated scalar samples are all kept",
-    ),
-    (
-        "prom_reordered_labels.prom.txt",
-        "TODO(#94): repeated scalar samples are all kept",
-    ),
-    (
-        "prom_split_family.prom.txt",
-        "TODO(#94): repeats across split families are kept",
-    ),
+/// Cases where the decoder differs from Go for now, with the exact samples that differ. Each later
+/// fix removes its case.
+const KNOWN_DIFFERENCES: &[Difference] = &[
+    // TODO(#94): OpenMetrics 1.0 classic histograms merge repeated points.
+    Difference {
+        case: "om1_histogram_new_ts.om.txt",
+        only_go: &[
+            r#"h_bucket{le="+Inf"} 1700000000000 3"#,
+            "h_count 1700000000000 3",
+            "h_sum 1700000000000 2",
+            r#"h_bucket{le="+Inf"} 1700000001000 4"#,
+            r#"h_bucket{le="1.0"} 1700000001000 2"#,
+            "h_count 1700000001000 4",
+            "h_sum 1700000001000 6",
+        ],
+        only_decoder: &[
+            r#"h_bucket{le="+Inf"} 1700000000000 4"#,
+            r#"h_bucket{le="1.0"} 1700000000000 2"#,
+            "h_count 1700000000000 4",
+            "h_sum 1700000000000 6",
+        ],
+    },
+    Difference {
+        case: "om1_histogram_same_ts.om.txt",
+        only_go: &[
+            r#"h_bucket{le="+Inf"} 1700000000000 3"#,
+            "h_count 1700000000000 3",
+            "h_sum 1700000000000 2",
+        ],
+        only_decoder: &[
+            r#"h_bucket{le="+Inf"} 1700000000000 4"#,
+            r#"h_bucket{le="1.0"} 1700000000000 2"#,
+            "h_count 1700000000000 4",
+            "h_sum 1700000000000 6",
+        ],
+    },
+    // TODO(#94): repeated scalar samples are all kept.
+    Difference {
+        case: "prom_counter_no_ts.prom.txt",
+        only_go: &[],
+        only_decoder: &[r#"c_total{a="1"} default 7"#],
+    },
+    Difference {
+        case: "prom_reordered_labels.prom.txt",
+        only_go: &[],
+        only_decoder: &[r#"a{x="1",y="2"} default 2"#],
+    },
+    // TODO(#94): repeats across split families are kept.
+    Difference {
+        case: "prom_split_family.prom.txt",
+        only_go: &[],
+        only_decoder: &[r#"requests_total{code="200"} default 7"#],
+    },
 ];
 
 /// Cases where the decoder differs from Go on purpose, with the exact samples that differ.
@@ -362,14 +393,8 @@ fn repeated_series_keep_what_go_keeps() {
             .decode(&input, &format_for(&name), &opts)
             .unwrap();
         let got = go_samples(&records);
-        if let Some((_, why)) = KNOWN_DIFFERENCES.iter().find(|(case, _)| *case == name) {
-            assert_ne!(
-                got, expected,
-                "{name} matches Go now, drop it from KNOWN_DIFFERENCES ({why})"
-            );
-            continue;
-        }
-        if let Some(difference) = ON_PURPOSE.iter().find(|d| d.case == name) {
+        let mut differences = KNOWN_DIFFERENCES.iter().chain(ON_PURPOSE);
+        if let Some(difference) = differences.find(|d| d.case == name) {
             difference.apply(&mut expected);
         }
         assert_eq!(got, expected, "{name}");
