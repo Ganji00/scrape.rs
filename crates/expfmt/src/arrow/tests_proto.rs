@@ -511,12 +511,12 @@ fn label_errors_match_the_text_decoder() {
     ));
 }
 
-fn span(offset: i32, length: u32) -> dto::BucketSpan {
+pub(super) fn span(offset: i32, length: u32) -> dto::BucketSpan {
     dto::BucketSpan { offset, length }
 }
 
 /// Integer exponential native histogram with positive buckets only.
-fn native(schema: i32, spans: Vec<dto::BucketSpan>, deltas: Vec<i64>) -> dto::Histogram {
+pub(super) fn native(schema: i32, spans: Vec<dto::BucketSpan>, deltas: Vec<i64>) -> dto::Histogram {
     let mut current = 0i64;
     let buckets: u64 = deltas
         .iter()
@@ -538,7 +538,7 @@ fn native(schema: i32, spans: Vec<dto::BucketSpan>, deltas: Vec<i64>) -> dto::Hi
     }
 }
 
-fn histogram_metric(pairs: &[(&str, &str)], histogram: dto::Histogram) -> dto::Metric {
+pub(super) fn histogram_metric(pairs: &[(&str, &str)], histogram: dto::Histogram) -> dto::Metric {
     dto::Metric {
         label: labels(pairs),
         histogram: Some(histogram),

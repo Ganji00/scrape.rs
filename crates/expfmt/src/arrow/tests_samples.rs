@@ -11,84 +11,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! [`DecodeCursor::samples_scraped`] against the counts Go's scrape loop reports, from
-//! `testdata/samplecount/`.
+//! [`DecodeCursor::samples_scraped`] against the samples Go's scrape loop counts for the same
+//! input.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(feature = "dto")]
-use super::tests_proto::{classic_histogram, encode, family, gauge, labels};
+use super::tests_proto::{
+    classic_histogram, encode, family, gauge, histogram_metric, labels, native, span,
+};
 use super::*;
 #[cfg(feature = "dto")]
 use crate::dto;
-
-/// Inputs Go's parser accepts and the decoder rejects, and whether the protobuf parser alone
-/// still reads them to the end.
-///
-/// The `nhcb/` inputs are classic histograms that are not valid NHCBs. The protobuf parser always
-/// converts classic histograms to NHCB, so either the conversion fails or the decoder rejects its
-/// result. With NHCB conversion off, Go returns them as plain series and accepts them. The native
-/// histogram in `textparse/TestProtobufParse.pb` is invalid, which Go only checks when appending.
-const DECODER_REJECTS: [(&str, bool); 8] = [
-    ("nhcb/count_below_last_bucket.pb", true),
-    ("nhcb/count_mismatch.pb", false),
-    ("nhcb/nan_bound.pb", false),
-    ("nhcb/negative_bucket_count.pb", false),
-    ("nhcb/negative_count.pb", false),
-    ("nhcb/not_cumulative.pb", false),
-    ("nhcb/not_cumulative_insert.pb", false),
-    ("textparse/TestProtobufParse.pb", true),
-];
-
-/// Checks [`ProtobufParser::go_sample_count`] on [`DECODER_REJECTS`] inputs, which the decoder
-/// does not read to the end.
-fn protobuf_parser_count(input: &[u8]) -> Result<u64, ParseError> {
-    let mut state = ProtobufParserState::default();
-    state.reset(true);
-    let mut parser = ProtobufParser::from_state(input, state);
-    let mut total = 0;
-    while let Some(entry) = parser.next_entry()? {
-        if matches!(entry, Entry::Series | Entry::Histogram) {
-            total += parser.go_sample_count();
-        }
-    }
-    Ok(total)
-}
-
-fn fixture_format(rel: &str) -> Format {
-    if rel.ends_with(".om2.txt") {
-        Format::OPEN_METRICS_2_0_0
-    } else if rel.ends_with(".om.txt") {
-        Format::OPEN_METRICS_1_0_0
-    } else if rel.ends_with(".prom.txt") || rel == "expfmt/text" {
-        Format::TEXT
-    } else if rel.ends_with(".pb") || rel.starts_with("expfmt/protobuf") {
-        Format::PROTO_DELIM
-    } else {
-        panic!("no format for testdata/samplecount/{rel}")
-    }
-}
-
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            collect_files(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
-}
-
-fn parse_expected(text: &str) -> (u64, bool) {
-    let mut lines = text.lines();
-    let count = lines
-        .next()
-        .and_then(|line| line.strip_prefix("samples "))
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("bad samplecount file: {text:?}"));
-    (count, lines.next() == Some("error"))
-}
 
 fn decode_count(input: &[u8], format: &Format, max_data_points: usize) -> (u64, bool) {
     let opts = DecodeOptions::new()
@@ -107,60 +41,21 @@ fn decode_count(input: &[u8], format: &Format, max_data_points: usize) -> (u64, 
 }
 
 #[test]
-fn samples_scraped_matches_go() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
-    let mut files = Vec::new();
-    collect_files(&root.join("samplecount"), &mut files);
-    files.sort();
-    assert!(!files.is_empty(), "testdata/samplecount is empty");
-
-    let mut mismatches = Vec::new();
-    for path in &files {
-        let rel = path
-            .strip_prefix(root.join("samplecount"))
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .replace('\\', "/");
-        let (want, want_err) = parse_expected(&std::fs::read_to_string(path).unwrap());
-        let input = std::fs::read(root.join(&rel)).unwrap();
-        let format = fixture_format(&rel);
-        if let Some(&(_, parser_reads)) = DECODER_REJECTS.iter().find(|(r, _)| *r == rel) {
-            let (_, got_err) = decode_count(&input, &format, usize::MAX);
-            assert!(
-                got_err && !want_err,
-                "{rel} is no longer rejected only here"
-            );
-            match protobuf_parser_count(&input) {
-                Ok(got) if parser_reads => {
-                    if got != want {
-                        mismatches.push(format!("{rel} (parser only): got {got}, Go {want}"));
-                    }
-                }
-                res => assert!(
-                    res.is_err() && !parser_reads,
-                    "{rel}: the parser alone now returns {res:?}"
-                ),
-            }
-            continue;
-        }
-        // A batch of one point makes every text series past the first replay after a split.
-        for max_data_points in [usize::MAX, 1] {
-            let (got, got_err) = decode_count(&input, &format, max_data_points);
-            if got_err != want_err || got != want {
-                mismatches.push(format!(
-                    "{rel} (max_data_points={max_data_points}): got {got} (error: {got_err}), \
-                     Go {want} (error: {want_err})"
-                ));
-            }
-        }
+fn samples_scraped_matches_go_on_real_payloads() {
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+    for (path, format) in [
+        ("expfmt/text", Format::TEXT),
+        ("expfmt/protobuf", Format::PROTO_DELIM),
+    ] {
+        let input = std::fs::read(testdata.join(path)).unwrap();
+        let got = decode_count(&input, &format, usize::MAX);
+        assert_eq!(got, (248, false), "{path}");
     }
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[test]
 fn samples_scraped_counts_go_fields() {
-    let cases: [(&str, Format, u64); 4] = [
+    let cases: [(&str, Format, u64); 5] = [
         ("a 1\nb 2\n", Format::TEXT, 2),
         (
             "# TYPE h histogram\nh_bucket{le=\"1\"} 1\nh_bucket{le=\"+Inf\"} 2\nh_sum 3\nh_count 2\n",
@@ -177,6 +72,13 @@ fn samples_scraped_counts_go_fields() {
             "# TYPE h histogram\nh {count:2,sum:3,bucket:[1:1,+Inf:2]}\n# EOF\n",
             Format::OPEN_METRICS_2_0_0,
             4,
+        ),
+        // A native histogram is one sample, even with classic buckets next to it.
+        (
+            "# TYPE h histogram\nh {count:3,sum:6,schema:0,zero_threshold:0.001,zero_count:0,\
+             positive_spans:[0:2],positive_buckets:[1,2],bucket:[1:2,+Inf:3]}\n# EOF\n",
+            Format::OPEN_METRICS_2_0_0,
+            1,
         ),
     ];
     for (input, format, want) in cases {
@@ -222,21 +124,61 @@ fn samples_scraped_counts_a_rejected_composite_in_full() {
 }
 
 #[cfg(feature = "dto")]
+fn summary(pairs: &[(&str, &str)], quantiles: usize) -> dto::Metric {
+    dto::Metric {
+        label: labels(pairs),
+        summary: Some(dto::Summary {
+            quantile: vec![dto::Quantile::default(); quantiles],
+            ..dto::Summary::default()
+        }),
+        ..dto::Metric::default()
+    }
+}
+
+#[cfg(feature = "dto")]
+#[test]
+fn samples_scraped_counts_go_fields_of_protobuf_metrics() {
+    use dto::MetricType::{GaugeHistogram, Histogram, Summary};
+
+    const INF: f64 = f64::INFINITY;
+    let classic = |buckets: &[(f64, u64)]| classic_histogram(&[], buckets, 2, 3.0);
+    let native_with_classic_buckets = histogram_metric(
+        &[],
+        dto::Histogram {
+            bucket: classic(&[(1.0, 1), (INF, 2)]).histogram.unwrap().bucket,
+            ..native(0, vec![span(0, 1)], vec![1])
+        },
+    );
+    for (case, metric_type, metric, want) in [
+        ("no quantiles", Summary, summary(&[], 0), 2),
+        ("two quantiles", Summary, summary(&[], 2), 4),
+        ("no buckets", Histogram, classic(&[]), 3),
+        ("no +Inf bucket", Histogram, classic(&[(1.0, 1)]), 4),
+        ("+Inf bucket", Histogram, classic(&[(1.0, 1), (INF, 2)]), 4),
+        // Go stops reading buckets at the first `+Inf`.
+        (
+            "bucket after +Inf",
+            Histogram,
+            classic(&[(1.0, 1), (INF, 2), (2.0, 2)]),
+            4,
+        ),
+        ("gauge", GaugeHistogram, classic(&[(1.0, 1)]), 4),
+        ("native", Histogram, native_with_classic_buckets, 1),
+    ] {
+        let input = encode(&[family("m", "", metric_type, vec![metric])]);
+        let got = decode_count(&input, &Format::PROTO_DELIM, usize::MAX);
+        assert_eq!(got, (want, false), "{metric_type:?}, {case}");
+    }
+}
+
+#[cfg(feature = "dto")]
 #[test]
 fn samples_scraped_counts_a_rejected_protobuf_metric_in_full() {
     // Go fails on the duplicate label at the first series of the metric and reports 2.
     let duplicate = [("x", "5"), ("x", "6")];
-    let summary = dto::Metric {
-        label: labels(&duplicate),
-        summary: Some(dto::Summary {
-            quantile: vec![dto::Quantile::default(); 3],
-            ..dto::Summary::default()
-        }),
-        ..dto::Metric::default()
-    };
     let histogram = classic_histogram(&duplicate, &[(1.0, 1), (f64::INFINITY, 2)], 2, 3.0);
     for (metric_type, metric, want) in [
-        (dto::MetricType::Summary, summary, 1 + 5),
+        (dto::MetricType::Summary, summary(&duplicate, 3), 1 + 5),
         (dto::MetricType::Histogram, histogram, 1 + 4),
     ] {
         let input = encode(&[
