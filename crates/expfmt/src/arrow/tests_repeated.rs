@@ -475,13 +475,14 @@ fn line_without_timestamp_is_at_the_default_timestamp() {
 #[test]
 fn repeat_changes_nothing_and_new_timestamp_keeps_its_own_data() {
     let input = "# TYPE h histogram\n\
-        h {count:3,sum:2,bucket:[+Inf:3]} 1700000000 st@1600000000 # {} 0.5 1700000000\n\
-        h {count:5,sum:6,bucket:[+Inf:5]} 1700000000 st@1500000000 # {} 0.6 1700000000\n\
-        h {count:7,sum:8,bucket:[+Inf:7]} 1700000001 st@1650000000 # {} 0.7 1700000001\n\
+        h{a=\"1\",b=\"2\"} {count:3,sum:2,bucket:[+Inf:3]} 1700000000 st@1600000000 # {} 0.5 1700000000\n\
+        h{b=\"2\",c=\"\",a=\"1\"} {count:5,sum:6,bucket:[+Inf:5]} 1700000000 st@1500000000 # {} 0.6 1700000000\n\
+        h{b=\"2\",a=\"1\"} {count:7,sum:8,bucket:[+Inf:7]} 1700000001 st@1650000000 # {} 0.7 1700000001\n\
         # EOF\n";
-    // The count, start time, and exemplar values of each point.
+    // The labels, count, start time, and exemplar values of each point.
     let points = |records: &OtapMetricRecords| -> Vec<_> {
         let points = records.histogram_data_points().unwrap();
+        let mut labels = dp_labels(records.histogram_dp_attrs());
         let exemplars = records.histogram_dp_exemplars().unwrap();
         let parents = exemplars.column_by_name("parent_id").unwrap();
         let parents = parents.as_primitive::<UInt32Type>().values();
@@ -493,12 +494,26 @@ fn repeat_changes_nothing_and_new_timestamp_keeps_its_own_data() {
             .map(|((id, count), start)| {
                 let exemplars = parents.iter().zip(&values);
                 let exemplars = exemplars.filter(|(parent, _)| **parent == id);
-                (count, start, exemplars.map(|(_, value)| *value).collect())
+                let exemplars = exemplars.map(|(_, value)| *value).collect();
+                let mut labels = labels.remove(&id).unwrap_or_default();
+                labels.sort();
+                (labels, count, start, exemplars)
             })
             .collect()
     };
-    let first = (3, Some(1_600_000_000_000_000_000), vec![0.5]);
-    let second = (7, Some(1_650_000_000_000_000_000), vec![0.7]);
+    let labels = [("a", "1"), ("b", "2")].map(|(k, v)| (k.to_owned(), v.to_owned()));
+    let first = (
+        labels.to_vec(),
+        3,
+        Some(1_600_000_000_000_000_000),
+        vec![0.5],
+    );
+    let second = (
+        labels.to_vec(),
+        7,
+        Some(1_650_000_000_000_000_000),
+        vec![0.7],
+    );
 
     let opts = DecodeOptions::default()
         .with_timestamp_ms(DEFAULT_TIMESTAMP_MS)
@@ -526,5 +541,42 @@ fn repeat_changes_nothing_and_new_timestamp_keeps_its_own_data() {
         let stale: Vec<_> = stale.iter().map(|c| c.num_data_points()).collect();
         assert_eq!(stale, [1]);
         assert!(tracker.is_empty());
+    }
+}
+
+#[test]
+fn labeled_summary_keeps_its_labels_at_each_timestamp() {
+    // `s{a="0"}` comes first, so the attributes the two points of `s{a="1"}` share are not the
+    // first ones staged.
+    let input = b"# TYPE s summary\n\
+        s{a=\"0\",b=\"2\"} {count:1,sum:1,quantile:[0.5:1]} 1700000000\n\
+        s{a=\"1\",b=\"2\"} {count:3,sum:2,quantile:[0.5:2]} 1700000000\n\
+        s{b=\"2\",c=\"\",a=\"1\"} {count:5,sum:6,quantile:[0.5:3]} 1700000000\n\
+        s{b=\"2\",a=\"1\"} {count:7,sum:8,quantile:[0.5:4]} 1700000001\n\
+        # EOF\n";
+    let expected = [
+        r#"s_count{a="0",b="2"} 1700000000000 1"#,
+        r#"s_count{a="1",b="2"} 1700000000000 3"#,
+        r#"s_count{a="1",b="2"} 1700000001000 7"#,
+        r#"s_sum{a="0",b="2"} 1700000000000 1"#,
+        r#"s_sum{a="1",b="2"} 1700000000000 2"#,
+        r#"s_sum{a="1",b="2"} 1700000001000 8"#,
+        r#"s{a="0",b="2",quantile="0.5"} 1700000000000 1"#,
+        r#"s{a="1",b="2",quantile="0.5"} 1700000000000 2"#,
+        r#"s{a="1",b="2",quantile="0.5"} 1700000001000 4"#,
+    ];
+    for (max_data_points, points_per_chunk) in
+        [(1, &[1, 1, 1][..]), (2, &[2, 1]), (usize::MAX, &[3])]
+    {
+        let opts = DecodeOptions::default().with_max_data_points_per_batch(max_data_points);
+        let chunks: Vec<_> = ArrowDecoder::new()
+            .decode_stream(input, &Format::OPEN_METRICS_2_0_0, &opts)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let points: Vec<_> = chunks.iter().map(|c| c.num_data_points()).collect();
+        assert_eq!(points, points_per_chunk);
+        let mut samples: Vec<_> = chunks.iter().flat_map(go_samples).collect();
+        samples.sort();
+        assert_eq!(samples, expected, "max_data_points={max_data_points}");
     }
 }
