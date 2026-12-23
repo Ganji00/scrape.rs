@@ -149,9 +149,8 @@ fn openmetrics2_cases() -> Vec<(&'static str, Vec<u8>)> {
         if line.starts_with('#') {
             repeated.push_str(&format!("{line}\n"));
         } else {
-            repeated.push_str(&format!(
-                "{line} 1700000000\n{line} 1700000001\n{line} 1700000001\n"
-            ));
+            // The first line has no timestamp, so `decode_staleness` tracks every series.
+            repeated.push_str(&format!("{line}\n{line} 1700000001\n{line} 1700000001\n"));
         }
     }
     vec![
