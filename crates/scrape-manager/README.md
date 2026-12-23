@@ -11,4 +11,14 @@ Prometheus target scrape pool management (`scrape`), HTTP/TLS client configurati
 
 The scrape loop drives concurrent futures with `FuturesUnordered` rather than `tokio::spawn`, so thread-per-core `!Send` `LocalSet` runtimes can pass non-`Send` sinks directly.
 
+## TLS and crypto providers
+
+`prometheus-scrape-manager` enables `reqwest`'s `rustls-no-provider` feature unconditionally and gates `reqwest`'s default `aws-lc-rs` provider behind the `rustls-aws-lc-rs` feature (enabled by default alongside `arrow`). Consumers that select their own `rustls` crypto provider (such as `ring`, `openssl`, or `symcrypt`) can disable default features:
+
+```toml
+prometheus-scrape-manager = { git = "https://github.com/prometheus/scrape.rs", default-features = false, features = ["arrow"] }
+```
+
+When `rustls-aws-lc-rs` is disabled, install a process-wide `rustls::crypto::CryptoProvider` before any `reqwest::Client` is built. That includes `HttpClientConfig::build_client`, `HttpClientConfig::client_builder().build()`, `ReqwestFetcher::new`, `ScrapeManager::with_reqwest`, and `KubernetesPodDiscovery` (for in-cluster discovery, the client is built on the first `refresh()`).
+
 Part of the [`prometheus/scrape.rs`](https://github.com/prometheus/scrape.rs) workspace.
