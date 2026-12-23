@@ -100,6 +100,18 @@ const ON_PURPOSE: &[Difference] = &[
             "h_sum 1700000000000 3",
         ],
     },
+    // Go tells series without a timestamp apart by their bytes, so `h{a="1",c=""}` does not repeat
+    // `h{a="1"}`. The decoder compares the final labels.
+    Difference {
+        case: "om2_histogram_ts_then_no_ts.om2.txt",
+        only_go: &[
+            r#"h_bucket{a="1",le="+Inf"} default 4"#,
+            r#"h_bucket{a="1",le="1.0"} default 2"#,
+            r#"h_count{a="1"} default 5"#,
+            r#"h_sum{a="1"} default 6"#,
+        ],
+        only_decoder: &[],
+    },
     // Go deduplicates each flat series, so it adds the new bound of the repeat to the first
     // line's buckets. The decoder keeps the first line as it is.
     Difference {
@@ -578,5 +590,25 @@ fn labeled_summary_keeps_its_labels_at_each_timestamp() {
         let mut samples: Vec<_> = chunks.iter().flat_map(go_samples).collect();
         samples.sort();
         assert_eq!(samples, expected, "max_data_points={max_data_points}");
+    }
+}
+
+#[test]
+fn series_goes_stale_when_a_kept_line_has_no_timestamp() {
+    let line = "h {count:3,sum:2,bucket:[+Inf:3]}";
+    for (first, second, tracked) in [
+        (" 1700000000", "", 0),
+        (" 1700000000", " 1700000001", 0),
+        ("", " 1700000000", 1),
+    ] {
+        let input = format!("# TYPE h histogram\n{line}{first}\n{line}{second}\n# EOF\n");
+        for max_data_points in [1, usize::MAX] {
+            let opts = DecodeOptions::default()
+                .with_timestamp_ms(DEFAULT_TIMESTAMP_MS)
+                .with_max_data_points_per_batch(max_data_points);
+            let mut tracker = StalenessTracker::new();
+            decode_steps(&mut ArrowDecoder::new(), &input, &opts, Some(&mut tracker));
+            assert_eq!(tracker.active_series_len(), tracked, "{input}{opts:?}");
+        }
     }
 }
