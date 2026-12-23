@@ -162,11 +162,11 @@ run = "mbx build --locked --all-features --benches"
 description = "Run benchmarks; extra arguments go to cargo, so -p and --bench can narrow the run"
 run = "mbx bench --locked --all-features"
 
-# The doc tasks use plain cargo because `mbx doc` is slower in CI: mbx does not
-# cache rustdoc for a package that contains a symlink, and every crate's LICENSE
-# is one. If the symlinks go away, update mbx to 2.3.0 or later before switching:
-# older versions store environment variable values in plain text in the rustdoc
-# cache.
+# The doc tasks use plain cargo because `mbx doc` was slower in CI: it compiled
+# aws-lc-sys again, and mbx does not cache rustdoc for a package that contains a
+# symlink, which every crate's LICENSE is. Before switching to mbx, update it to
+# 2.3.0 or later: older versions store environment variable values in plain text
+# in the rustdoc cache.
 [tasks.doc]
 description = "Check rustdoc with all features and warnings denied; extra arguments go to cargo"
 env = { RUSTDOCFLAGS = "--deny warnings" }
