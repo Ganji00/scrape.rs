@@ -48,6 +48,7 @@ fn samples_scraped_matches_go_on_real_payloads() {
         ("expfmt/protobuf", Format::PROTO_DELIM),
     ] {
         let input = std::fs::read(testdata.join(path)).unwrap();
+        // Go's scrape loop counts 248 samples in both.
         let got = decode_count(&input, &format, usize::MAX);
         assert_eq!(got, (248, false), "{path}");
     }
@@ -75,16 +76,22 @@ fn samples_scraped_counts_go_fields() {
         ),
         // A native histogram is one sample, even with classic buckets next to it.
         (
-            "# TYPE h histogram\nh {count:3,sum:6,schema:0,zero_threshold:0.001,zero_count:0,\
-             positive_spans:[0:2],positive_buckets:[1,2],bucket:[1:2,+Inf:3]}\n# EOF\n",
+            "# TYPE h histogram\n\
+             h{a=\"1\"} {count:3,sum:6,schema:0,zero_threshold:0.001,zero_count:0,\
+             positive_spans:[0:2],positive_buckets:[1,2],bucket:[1:2,+Inf:3]}\n\
+             h{a=\"2\"} {count:2,sum:3,bucket:[1:1,+Inf:2]}\n\
+             h{a=\"3\"} {count:3,sum:6,schema:0,zero_threshold:0.001,zero_count:0,\
+             positive_spans:[0:2],positive_buckets:[1,2]}\n\
+             x 1\n# EOF\n",
             Format::OPEN_METRICS_2_0_0,
-            1,
+            7,
         ),
     ];
     for (input, format, want) in cases {
-        let (got, failed) = decode_count(input.as_bytes(), &format, usize::MAX);
-        assert!(!failed, "{input:?}");
-        assert_eq!(got, want, "{input:?}");
+        for max_data_points in [usize::MAX, 1] {
+            let got = decode_count(input.as_bytes(), &format, max_data_points);
+            assert_eq!(got, (want, false), "{max_data_points}, {input:?}");
+        }
     }
 }
 
