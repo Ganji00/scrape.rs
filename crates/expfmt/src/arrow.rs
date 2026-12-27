@@ -219,12 +219,8 @@ impl DecodeCursor {
     /// before the error. A protobuf summary or classic histogram, or an OpenMetrics 2.0 composite
     /// value, that fails after it was parsed, for example on a duplicate label, counts in full,
     /// where Go stops at its first rejected series.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the scrape manager will report it, see #57")
-    )]
     #[must_use]
-    pub(crate) const fn samples_scraped(&self) -> u64 {
+    pub const fn samples_scraped(&self) -> u64 {
         self.samples_scraped
     }
 }
