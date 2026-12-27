@@ -239,6 +239,9 @@ pub trait ArrowScrapeSink {
     /// When `report.up == false` and `report.batches_emitted > 0`, decoding failed after earlier
     /// chunks were streamed to [`ArrowScrapeSink::on_batch`]; transactional sinks must roll back
     /// those tentative batches.
+    ///
+    /// A sink that writes `up` and the other report series builds them here from `report` with
+    /// [`crate::scrape::ReportSeriesBuilder`], after the rollback.
     fn on_scrape_complete(
         &self,
         target: &ScrapeTarget,

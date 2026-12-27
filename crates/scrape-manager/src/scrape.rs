@@ -29,6 +29,8 @@ mod config;
 mod http;
 mod manager;
 mod pool;
+#[cfg(feature = "arrow")]
+mod report;
 mod router;
 mod schedule;
 mod target;
@@ -50,6 +52,8 @@ pub use manager::{
 pub use pool::{BodyBufferPool, PooledBodyBuffer};
 #[cfg(feature = "arrow")]
 pub use pool::{DecoderPool, PooledDecoder};
+#[cfg(feature = "arrow")]
+pub use report::ReportSeriesBuilder;
 pub use router::{TargetObserver, TargetRouter};
 pub use schedule::target_offset;
 pub use target::{TargetBuildError, TargetBuildErrorKind, targets_from_group};

@@ -21,6 +21,7 @@
 
 mod columns;
 mod family;
+mod gauges;
 mod intern;
 mod native;
 mod options;
@@ -55,6 +56,7 @@ use self::columns::{
     ScratchBuffers, SummaryDpTable, f64_to_u64_count, ms_to_ns, parse_hex_array,
 };
 use self::family::{CurrentFamily, FamilyAssembly, SeriesRole};
+pub use self::gauges::GaugePoint;
 use self::intern::StringInterner;
 use self::native::{NativeView, invalid_histogram, push_exponential};
 pub use self::options::{
