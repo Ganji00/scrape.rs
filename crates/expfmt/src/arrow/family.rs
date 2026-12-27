@@ -525,8 +525,8 @@ impl FamilyAssembly {
     /// Returns the group a whole point of the series `attrs` goes into, or `None` when the line
     /// repeats the series' latest point and must be dropped.
     ///
-    /// Go's scrape loop drops a line without a timestamp when it already stored a sample of the
-    /// series, at any timestamp ([scrape_append_v2.go#L250-L251]), and its TSDB keeps the first
+    /// Go's scrape loop drops a line without a timestamp when it already saw the series in this
+    /// scrape, at any timestamp ([scrape_append_v2.go#L250-L251]), and its TSDB keeps the first
     /// sample at a timestamp. A new timestamp starts a new group, which later lines of the series
     /// find first.
     ///
