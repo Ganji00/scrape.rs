@@ -48,9 +48,11 @@ fn samples_scraped_matches_go_on_real_payloads() {
         ("expfmt/protobuf", Format::PROTO_DELIM),
     ] {
         let input = std::fs::read(testdata.join(path)).unwrap();
-        // Go's scrape loop counts 248 samples in both.
-        let got = decode_count(&input, &format, usize::MAX);
-        assert_eq!(got, (248, false), "{path}");
+        for max_data_points in [usize::MAX, 1] {
+            // Go's scrape loop counts 248 samples in both.
+            let got = decode_count(&input, &format, max_data_points);
+            assert_eq!(got, (248, false), "{max_data_points}, {path}");
+        }
     }
 }
 
