@@ -41,62 +41,80 @@ import (
 )
 
 var repeatedFormats = []struct {
-	suffix, protocol, contentType string
+	prefix, protocol, contentType string
 }{
-	{".om2.txt", "OpenMetricsText2.0.0", "application/openmetrics-text; version=2.0.0; charset=utf-8"},
-	{".om.txt", "OpenMetricsText1.0.0", "application/openmetrics-text; version=1.0.0; charset=utf-8"},
-	{".prom.txt", "PrometheusText0.0.4", "text/plain; version=0.0.4; charset=utf-8"},
+	{"om2_", "OpenMetricsText2.0.0", "application/openmetrics-text; version=2.0.0; charset=utf-8"},
+	{"om1_", "OpenMetricsText1.0.0", "application/openmetrics-text; version=1.0.0; charset=utf-8"},
+	{"prom_", "PrometheusText0.0.4", "text/plain; version=0.0.4; charset=utf-8"},
 }
 
-// writeRepeatedExpected copies the inputs in testdata/repeated, scrapes each one once with the
-// pinned scrape.Manager into a real TSDB, and writes the samples the TSDB kept to
-// <input>.expected. Those files are the reference for how a repeated series is deduplicated:
+type repeatedCase struct{ name, input string }
+
+// writeRepeatedExpected scrapes each case in testdata/repeated.txt once with the pinned
+// scrape.Manager into a real TSDB, and writes the samples the TSDB kept to
+// repeated_expected.txt. That file is the reference for how a repeated series is deduplicated:
 // part of it happens in the scrape loop (scrape_append_v2.go#L250-L251) and part in the TSDB
-// commit, so the harness runs both instead of copying either rule. Each line is
-// `name{labels} timestamp value` without the job and instance labels, and labels are left out
-// when there are none.
+// commit, so the harness runs both instead of copying either rule. Both files hold one
+// `=== <name>` section per case, and the prefix of the name selects the format. Each expected
+// line is `name{labels} timestamp value` without the job and instance labels, and labels are
+// left out when there are none.
 func writeRepeatedExpected(outRoot string) ([]string, error) {
-	inputs, err := copyDirFiles(filepath.Join("testdata", "repeated"), filepath.Join(outRoot, "repeated"), outRoot)
+	cases, err := readRepeatedCases(filepath.Join("testdata", "repeated.txt"))
 	if err != nil {
 		return nil, err
 	}
 
-	synced := inputs
-	for _, rel := range inputs {
-		expected, err := writeRepeatedCase(outRoot, rel)
+	var out strings.Builder
+	for _, c := range cases {
+		samples, err := scrapeRepeatedCase(c)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %w", c.name, err)
 		}
-		synced = append(synced, expected)
+		out.WriteString("=== " + c.name + "\n" + samples)
 	}
-	return synced, nil
+	const outName = "repeated_expected.txt"
+	outPath := filepath.Join(outRoot, outName)
+	if err := os.WriteFile(outPath, []byte(out.String()), 0o644); err != nil {
+		return nil, fmt.Errorf("write %s: %w", outPath, err)
+	}
+	return []string{outName}, nil
 }
 
-func writeRepeatedCase(outRoot, rel string) (string, error) {
-	inPath := filepath.Join(outRoot, filepath.FromSlash(rel))
-	body, err := os.ReadFile(inPath)
+func readRepeatedCases(path string) ([]repeatedCase, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("read %s: %w", inPath, err)
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	protocol, contentType := "", ""
+	var cases []repeatedCase
+	seen := map[string]bool{}
+	for line := range strings.Lines(string(data)) {
+		if name, ok := strings.CutPrefix(line, "=== "); ok {
+			name = strings.TrimSuffix(name, "\n")
+			if seen[name] {
+				return nil, fmt.Errorf("%s: duplicate case %q", path, name)
+			}
+			seen[name] = true
+			cases = append(cases, repeatedCase{name: name})
+			continue
+		}
+		if len(cases) == 0 {
+			return nil, fmt.Errorf("%s: %q before the first case", path, line)
+		}
+		cases[len(cases)-1].input += line
+	}
+	if len(cases) == 0 {
+		return nil, fmt.Errorf("%s: no cases", path)
+	}
+	return cases, nil
+}
+
+func scrapeRepeatedCase(c repeatedCase) (string, error) {
 	for _, f := range repeatedFormats {
-		if strings.HasSuffix(rel, f.suffix) {
-			protocol, contentType = f.protocol, f.contentType
-			break
+		if strings.HasPrefix(c.name, f.prefix) {
+			return scrapeOnceIntoTSDB(f.protocol, f.contentType, []byte(c.input))
 		}
 	}
-	if protocol == "" {
-		return "", fmt.Errorf("%s: unknown input suffix", rel)
-	}
-	samples, err := scrapeOnceIntoTSDB(protocol, contentType, body)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", rel, err)
-	}
-	outPath := inPath + ".expected"
-	if err := os.WriteFile(outPath, []byte(samples), 0o644); err != nil {
-		return "", fmt.Errorf("write %s: %w", outPath, err)
-	}
-	return rel + ".expected", nil
+	return "", errors.New("unknown format prefix")
 }
 
 // firstScrapeAppendable commits only the first scrape, so later scrapes and the staleness
@@ -268,6 +286,9 @@ func renderTSDB(st storage.Queryable) (string, error) {
 		out.WriteByte(' ')
 		out.WriteString(strconv.FormatFloat(s.v, 'g', -1, 64))
 		lines = append(lines, out.String())
+	}
+	if len(lines) == 0 {
+		return "", errors.New("no samples")
 	}
 	sort.Strings(lines)
 	return strings.Join(lines, "\n") + "\n", nil

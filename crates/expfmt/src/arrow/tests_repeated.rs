@@ -12,7 +12,7 @@
 // limitations under the License.
 
 //! Repeated series against the samples Go's scrape loop and TSDB keep, from
-//! `testdata/repeated` (see `tests/go-harness/repeated_expected.go`).
+//! `testdata/repeated_expected.txt` (see `tests/go-harness/repeated_expected.go`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -36,7 +36,7 @@ const DEFAULT_TIMESTAMP_MS: i64 = 1_800_000_000_000;
 const KNOWN_DIFFERENCES: &[Difference] = &[
     // TODO(#94): OpenMetrics 1.0 classic histograms merge repeated points.
     Difference {
-        case: "om1_histogram_new_ts.om.txt",
+        case: "om1_histogram_new_ts",
         only_go: &[
             r#"h_bucket{le="+Inf"} 1700000000000 3"#,
             "h_count 1700000000000 3",
@@ -54,7 +54,7 @@ const KNOWN_DIFFERENCES: &[Difference] = &[
         ],
     },
     Difference {
-        case: "om1_histogram_same_ts.om.txt",
+        case: "om1_histogram_same_ts",
         only_go: &[
             r#"h_bucket{le="+Inf"} 1700000000000 3"#,
             "h_count 1700000000000 3",
@@ -69,18 +69,18 @@ const KNOWN_DIFFERENCES: &[Difference] = &[
     },
     // TODO(#94): repeated scalar samples are all kept.
     Difference {
-        case: "prom_counter_no_ts.prom.txt",
+        case: "prom_counter_no_ts",
         only_go: &[],
         only_decoder: &[r#"c_total{a="1"} default 7"#],
     },
     Difference {
-        case: "prom_reordered_labels.prom.txt",
+        case: "prom_reordered_labels",
         only_go: &[],
         only_decoder: &[r#"a{x="1",y="2"} default 2"#],
     },
     // TODO(#94): repeats across split families are kept.
     Difference {
-        case: "prom_split_family.prom.txt",
+        case: "prom_split_family",
         only_go: &[],
         only_decoder: &[r#"requests_total{code="200"} default 7"#],
     },
@@ -91,7 +91,7 @@ const ON_PURPOSE: &[Difference] = &[
     // Go's TSDB rejects the older point as out of order. The decoder keeps it and lets storage
     // decide.
     Difference {
-        case: "om2_histogram_older_ts.om2.txt",
+        case: "om2_histogram_older_ts",
         only_go: &[],
         only_decoder: &[
             r#"h_bucket{le="+Inf"} 1700000000000 3"#,
@@ -103,7 +103,7 @@ const ON_PURPOSE: &[Difference] = &[
     // Go tells series without a timestamp apart by their bytes, so `h{a="1",c=""}` does not repeat
     // `h{a="1"}`. The decoder compares the final labels.
     Difference {
-        case: "om2_histogram_ts_then_no_ts.om2.txt",
+        case: "om2_histogram_ts_then_no_ts",
         only_go: &[
             r#"h_bucket{a="1",le="+Inf"} default 4"#,
             r#"h_bucket{a="1",le="1.0"} default 2"#,
@@ -115,7 +115,7 @@ const ON_PURPOSE: &[Difference] = &[
     // Go deduplicates each flat series, so it adds the new bound of the repeat to the first
     // line's buckets. The decoder keeps the first line as it is.
     Difference {
-        case: "om2_histogram_new_bound.om2.txt",
+        case: "om2_histogram_new_bound",
         only_go: &[r#"h_bucket{le="2.0"} 1700000000000 2"#],
         only_decoder: &[],
     },
@@ -140,15 +140,31 @@ impl Difference {
 }
 
 fn format_for(name: &str) -> Format {
-    if name.ends_with(".om2.txt") {
+    if name.starts_with("om2_") {
         Format::OPEN_METRICS_2_0_0
-    } else if name.ends_with(".om.txt") {
+    } else if name.starts_with("om1_") {
         Format::OPEN_METRICS_1_0_0
-    } else if name.ends_with(".prom.txt") {
+    } else if name.starts_with("prom_") {
         Format::TEXT
     } else {
-        panic!("{name}: unknown input suffix")
+        panic!("{name}: unknown format prefix")
     }
+}
+
+/// Reads the name and content of each `=== <name>` section of a file in the repository.
+fn read_sections(path: &str) -> Vec<(String, String)> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path);
+    let mut sections: Vec<(String, String)> = Vec::new();
+    for line in std::fs::read_to_string(path).unwrap().split_inclusive('\n') {
+        if let Some(name) = line.strip_prefix("=== ") {
+            sections.push((name.trim_end().to_owned(), String::new()));
+        } else {
+            sections.last_mut().unwrap().1.push_str(line);
+        }
+    }
+    sections
 }
 
 /// Formats a float like Go's `strconv.FormatFloat(v, 'g', -1, 64)` for the values in the
@@ -388,21 +404,19 @@ fn go_samples(records: &OtapMetricRecords) -> Vec<String> {
 
 #[test]
 fn repeated_series_keep_what_go_keeps() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/repeated");
     let opts = DecodeOptions::default().with_timestamp_ms(DEFAULT_TIMESTAMP_MS);
-    let mut inputs: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| !name.ends_with(".expected"))
-        .collect();
-    inputs.sort();
+    let inputs = read_sections("tests/go-harness/testdata/repeated.txt");
+    let expected = read_sections("testdata/repeated_expected.txt");
+    let names = |sections: &[(String, String)]| -> Vec<_> {
+        sections.iter().map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(names(&inputs), names(&expected));
     assert!(inputs.len() >= 13, "{inputs:?}");
-    for name in inputs {
-        let input = std::fs::read(dir.join(&name)).unwrap();
-        let expected = std::fs::read_to_string(dir.join(format!("{name}.expected"))).unwrap();
+    for ((name, input), (_, expected)) in inputs.iter().zip(&expected) {
+        let input = input.as_bytes();
         let mut expected: Vec<_> = expected.lines().map(str::to_owned).collect();
         let records = ArrowDecoder::new()
-            .decode(&input, &format_for(&name), &opts)
+            .decode(input, &format_for(name), &opts)
             .unwrap();
         let got = go_samples(&records);
         let mut differences = KNOWN_DIFFERENCES.iter().chain(ON_PURPOSE);
@@ -415,7 +429,7 @@ fn repeated_series_keep_what_go_keeps() {
         // next batch.
         for max_data_points in [1, 2] {
             let mut expected = expected.clone();
-            if name == "om2_histogram_no_ts.om2.txt" && max_data_points == 1 {
+            if name == "om2_histogram_no_ts" && max_data_points == 1 {
                 // NOTE: `h{a="2"}` fills the one-point batch, so the batch holding the first
                 // `h{a="1"}` is sent before its repeat arrives, and the repeat is kept. This pins
                 // that known gap.
@@ -432,7 +446,7 @@ fn repeated_series_keep_what_go_keeps() {
             }
             let opts = opts.with_max_data_points_per_batch(max_data_points);
             let mut streamed: Vec<_> = ArrowDecoder::new()
-                .decode_stream(&input, &format_for(&name), &opts)
+                .decode_stream(input, &format_for(name), &opts)
                 .flat_map(|chunk| {
                     let chunk = chunk.unwrap();
                     assert!(

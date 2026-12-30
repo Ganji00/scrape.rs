@@ -29,8 +29,8 @@
 // the entries textparse.NewProtobufParser returns to testdata/protobufparse/, with
 // classic histograms converted to NHCB. It also marshals the hand-written NHCB
 // cases from testdata/nhcb/*.prototxt to testdata/nhcb/*.pb. It also scrapes each
-// input in testdata/repeated once with scrape.Manager into a real TSDB and writes
-// the samples it kept to testdata/repeated/*.expected.
+// case in testdata/repeated.txt once with scrape.Manager into a real TSDB and writes
+// the samples it kept to testdata/repeated_expected.txt.
 package main
 
 import (
