@@ -28,6 +28,7 @@
 mod config;
 mod http;
 mod manager;
+pub(crate) mod metrics;
 mod pool;
 #[cfg(feature = "arrow")]
 mod report;
@@ -49,6 +50,8 @@ pub use manager::ArrowScrapeSink;
 pub use manager::{
     ManagerStats, RawScrapeSink, ScrapeCommand, ScrapeControl, ScrapeManager, ScrapeReport,
 };
+#[cfg(feature = "metrics")]
+pub use metrics::ScrapeMetrics;
 pub use pool::{BodyBufferPool, PooledBodyBuffer};
 #[cfg(feature = "arrow")]
 pub use pool::{DecoderPool, PooledDecoder};

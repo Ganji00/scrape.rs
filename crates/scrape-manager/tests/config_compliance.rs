@@ -795,3 +795,55 @@ fn test_common_http_and_tls_config_compliance() {
         );
     }
 }
+
+// Expected values come from Go `config.Load` and `scrape.TargetsFromGroup` at v0.315.1.
+#[test]
+fn metrics_path_is_kept_as_written_and_escaped_only_in_the_url() {
+    for (field, path, url) in [
+        (
+            "metrics_path: '/my path'",
+            "/my path",
+            "http://h:1/my%20path",
+        ),
+        ("metrics_path: '/prøbe'", "/prøbe", "http://h:1/pr%C3%B8be"),
+        ("metrics_path: '/a%2Fb'", "/a%2Fb", "http://h:1/a%252Fb"),
+        ("metrics_path: '/%zz'", "/%zz", "http://h:1/%25zz"),
+        ("metrics_path: '/x?y'", "/x?y", "http://h:1/x%3Fy"),
+        ("metrics_path: '/a://b'", "/a://b", "http://h:1/a://b"),
+        // Go keeps an explicit empty path and requests `/` (`url.URL.String` prints `http://h:1`).
+        ("metrics_path: ''", "", "http://h:1/"),
+        // Go's YAML decoder turns null into `""` too.
+        ("metrics_path:", "", "http://h:1/"),
+        ("metrics_path: null", "", "http://h:1/"),
+        ("metrics_path: ~", "", "http://h:1/"),
+        // Only an omitted field gets the default.
+        ("scheme: http", "/metrics", "http://h:1/metrics"),
+    ] {
+        let cfg = prometheus_scrape_manager::config::load(
+            &format!(
+                "scrape_configs:\n- job_name: j\n  {field}\n  static_configs: [{{targets: ['h:1']}}]\n"
+            ),
+            false,
+        )
+        .unwrap_or_else(|err| panic!("{field:?}: {err}"));
+        let scfg = &cfg.scrape_configs[0];
+        assert_eq!(scfg.metrics_path, path, "{field:?}");
+
+        let populate = prometheus_relabel::TargetPopulateConfig {
+            job_name: scfg.job_name.clone(),
+            metrics_path: scfg.metrics_path.clone(),
+            ..prometheus_relabel::TargetPopulateConfig::default()
+        };
+        let group = TargetGroup {
+            targets: vec![prometheus_relabel::LabelSet::from([(
+                prometheus_relabel::ADDRESS_LABEL.to_owned(),
+                "h:1".to_owned(),
+            )])],
+            ..TargetGroup::default()
+        };
+        let (targets, failures) =
+            prometheus_scrape_manager::scrape::targets_from_group(&group, &populate, &[]);
+        assert!(failures.is_empty(), "{field:?}: {failures:?}");
+        assert_eq!(targets[0].url().as_str(), url, "{field:?}");
+    }
+}

@@ -709,7 +709,7 @@ pub struct ScrapeConfig {
         deserialize_with = "deserialize_string_or_scalar"
     )]
     pub scrape_failure_log_file: String,
-    /// HTTP resource path from which to fetch metrics (defaults to `/metrics`).
+    /// HTTP resource path from which to fetch metrics (defaults to `/metrics` when omitted).
     #[serde(
         default = "default_metrics_path",
         skip_serializing_if = "String::is_empty",
@@ -1078,11 +1078,8 @@ impl ScrapeConfig {
             }
         }
 
-        if self.metrics_path.is_empty() {
-            self.metrics_path = "/metrics".to_owned();
-        } else {
-            self.metrics_path = escape_metrics_path(&self.metrics_path)?;
-        }
+        // NOTE: Go keeps `metrics_path` as written, even when empty; `Target.URL` escapes it when
+        // building the URL.
 
         if self.scheme.is_empty() {
             self.scheme = "http".to_owned();
@@ -1174,18 +1171,6 @@ fn validate_relabel_config(rc: &mut RelabelConfig, scheme: ValidationScheme) -> 
         }
     }
     rc.validate(scheme).map_err(|e| e.to_string())
-}
-
-fn escape_metrics_path(path: &str) -> Result<String, String> {
-    validate_go_url(path)?;
-    // Parse and re-emit escaped path identically to Go `url.Parse(path).EscapedPath()`.
-    let dummy = format!("http://localhost/{}", path.trim_start_matches('/'));
-    let parsed = url::Url::parse(&dummy).map_err(|e| e.to_string())?;
-    let mut escaped = parsed.path().to_owned();
-    if !path.starts_with('/') {
-        escaped = escaped.trim_start_matches('/').to_owned();
-    }
-    Ok(escaped)
 }
 
 /// Top-level alerting configuration (`config.AlertingConfig`).
@@ -2755,6 +2740,22 @@ where
     }
 
     let mut val_for_de = val.clone();
+    // NOTE: Go's YAML decoder sets a null `metrics_path` to `""` instead of keeping the
+    // `/metrics` default, so turn it into `""` before nulls are stripped.
+    if let serde_yaml::Value::Mapping(ref mut map) = val_for_de
+        && let Some(serde_yaml::Value::Sequence(seq)) =
+            map.get_mut(serde_yaml::Value::String("scrape_configs".to_owned()))
+    {
+        for item in seq {
+            if let serde_yaml::Value::Mapping(sc_map) = item
+                && let Some(mp) =
+                    sc_map.get_mut(serde_yaml::Value::String("metrics_path".to_owned()))
+                && mp.is_null()
+            {
+                *mp = serde_yaml::Value::String(String::new());
+            }
+        }
+    }
     strip_null_mapping_values(&mut val_for_de);
     let mut cfg: Config = serde_yaml::from_value(val_for_de).map_err(|e| {
         let msg = e.to_string();

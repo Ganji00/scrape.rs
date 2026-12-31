@@ -58,7 +58,7 @@ fn samples_scraped_matches_go_on_real_payloads() {
 
 #[test]
 fn samples_scraped_counts_go_fields() {
-    let cases: [(&str, Format, u64); 5] = [
+    let cases: [(&str, Format, u64); 6] = [
         ("a 1\nb 2\n", Format::TEXT, 2),
         (
             "# TYPE h histogram\nh_bucket{le=\"1\"} 1\nh_bucket{le=\"+Inf\"} 2\nh_sum 3\nh_count 2\n",
@@ -75,6 +75,14 @@ fn samples_scraped_counts_go_fields() {
             "# TYPE h histogram\nh {count:2,sum:3,bucket:[1:1,+Inf:2]}\n# EOF\n",
             Format::OPEN_METRICS_2_0_0,
             4,
+        ),
+        // Go counts a repeated line before it drops it.
+        (
+            "# TYPE h histogram\n\
+             h {count:2,sum:3,bucket:[1:1,+Inf:2]}\n\
+             h {count:2,sum:3,bucket:[1:1,+Inf:2]}\n# EOF\n",
+            Format::OPEN_METRICS_2_0_0,
+            8,
         ),
         // A native histogram is one sample, even with classic buckets next to it.
         (

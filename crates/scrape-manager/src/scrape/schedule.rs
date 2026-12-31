@@ -107,6 +107,9 @@ struct TargetSlot {
     seen_epoch: u64,
     in_flight: bool,
     removed: bool,
+    /// When the last scrape of this target was popped, for the interval length histogram.
+    #[cfg(feature = "metrics")]
+    last_started: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,6 +140,9 @@ pub(crate) struct DueTarget {
     pub(crate) slot_id: usize,
     pub(crate) generation: u64,
     pub(crate) target: Arc<ScrapeTarget>,
+    /// Time since the previous scrape of this target was popped, `None` on its first scrape.
+    #[cfg(feature = "metrics")]
+    pub(crate) since_last_start: Option<Duration>,
 }
 
 /// Single-structure min-heap target timer queue (`O(N)` memory, `O(log N)` per scrape tick).
@@ -233,6 +239,8 @@ impl TargetSchedule {
                 seen_epoch: epoch,
                 in_flight: false,
                 removed: false,
+                #[cfg(feature = "metrics")]
+                last_started: None,
             };
 
             let slot_id = if let Some(reused) = self.free_slots.pop() {
@@ -264,6 +272,12 @@ impl TargetSchedule {
             }
             if slot.in_flight {
                 slot.removed = true;
+                // A target added back before this scrape completes revives the slot. Like a
+                // target removed while idle, it starts a new interval history.
+                #[cfg(feature = "metrics")]
+                {
+                    slot.last_started = None;
+                }
                 removed_in_flight.insert(Arc::clone(target_key), slot_id);
             } else {
                 slots[slot_id] = None;
@@ -296,6 +310,11 @@ impl TargetSchedule {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.index_by_target.is_empty()
+    }
+
+    /// Number of active targets, after deduplication.
+    pub(crate) fn len(&self) -> usize {
+        self.index_by_target.len()
     }
 
     /// Returns the earliest `Instant` at which a valid non-removed target is due.
@@ -348,10 +367,17 @@ impl TargetSchedule {
 
             self.overruns = self.overruns.saturating_add(skipped);
             slot.in_flight = true;
+            #[cfg(feature = "metrics")]
+            let since_last_start = slot
+                .last_started
+                .replace(now)
+                .map(|prev| now.saturating_duration_since(prev));
             return Some(DueTarget {
                 slot_id: entry.slot_id,
                 generation: slot.generation,
                 target: Arc::clone(&slot.target),
+                #[cfg(feature = "metrics")]
+                since_last_start,
             });
         }
         None
@@ -608,6 +634,49 @@ mod tests {
             .pop_due(first_due + interval * 2)
             .expect("fires after completion");
         assert_eq!(next.target.url(), t1.url());
+    }
+
+    /// A target removed while in flight and added back before its scrape completes starts a new
+    /// interval history, like a target removed while idle. A target that stays keeps its own.
+    #[cfg(feature = "metrics")]
+    #[tokio::test(start_paused = true)]
+    async fn readding_in_flight_target_forgets_its_last_start() {
+        let interval = Duration::from_secs(10);
+        let base = Instant::now();
+        let flapping = ScrapeTarget::parse("http://127.0.0.1:8092/metrics").expect("flapping");
+        let kept = ScrapeTarget::parse("http://127.0.0.1:8093/metrics").expect("kept");
+        let wall_at = |at: Instant| WALL_NANOS + (at - base).as_nanos();
+
+        let mut sched = TargetSchedule::new(interval, 11);
+        sched.sync_targets(vec![flapping.clone(), kept.clone()], base, WALL_NANOS);
+        let first_round = base + interval;
+        let mut active = Vec::new();
+        while let Some(due) = sched.pop_due(first_round) {
+            assert_eq!(due.since_last_start, None);
+            active.push(due);
+        }
+        assert_eq!(active.len(), 2);
+
+        // Every next due lies after `first_round`, so the flap and the completions there miss
+        // no tick.
+        sched.sync_targets(vec![kept.clone()], first_round, wall_at(first_round));
+        sched.sync_targets(
+            vec![flapping.clone(), kept.clone()],
+            first_round,
+            wall_at(first_round),
+        );
+        for due in &active {
+            sched.complete(due.slot_id, due.generation, first_round);
+        }
+
+        let second_round = first_round + interval;
+        let mut since = std::collections::HashMap::new();
+        while let Some(due) = sched.pop_due(second_round) {
+            since.insert(due.target.url().to_string(), due.since_last_start);
+        }
+        assert_eq!(since.len(), 2, "{since:?}");
+        assert_eq!(since[flapping.url().as_str()], None);
+        assert!(since[kept.url().as_str()].is_some(), "{since:?}");
     }
 
     #[tokio::test(start_paused = true)]

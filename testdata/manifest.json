@@ -501,6 +501,7 @@
     "protobufparse/nhcb/not_cumulative_insert.pb",
     "protobufparse/textparse/TestProtobufParse.pb",
     "protobufparse/textparse/TestProtobufParseWithNHCB.pb",
+    "repeated_expected.txt",
     "textparse/1histogram.om.txt",
     "textparse/TestOpenMetrics2Parse.om2.txt",
     "textparse/TestOpenMetrics2ParseCompositeClassicGaugeHistogram.om2.txt",
