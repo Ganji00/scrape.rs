@@ -22,6 +22,9 @@ use futures_util::StreamExt;
 use futures_util::stream::{self, SelectAll};
 use tokio::time::Instant;
 
+#[cfg(feature = "metrics")]
+use super::metrics::DiscoveryMetrics;
+use super::metrics::DiscoveryRecorder;
 use super::{Discoverer, DiscoveryError, TargetGroup};
 
 /// Default delay between target set updates handed to a [`DiscoverySink`], matching the
@@ -92,9 +95,10 @@ pub trait DiscoverySink {
     /// Receives a failed discovery pass, named by the provider that produced it.
     ///
     /// A failed pass keeps every target the provider reported previously, so this is reporting
-    /// only. It replaces the `Unable to refresh target groups` log line and the `Failures`
-    /// counter of Prometheus `refresh.Discovery`, which this crate cannot emit because it takes
-    /// no logging or metrics dependency.
+    /// only. It replaces the `Unable to refresh target groups` log line of Prometheus
+    /// `refresh.Discovery`, which this crate cannot emit because it takes no logging dependency.
+    /// With the `metrics` feature, `DiscoveryManager::with_metrics` also counts the failure in
+    /// `prometheus_sd_refresh_failures_total`.
     fn on_refresh_error(&self, provider: &str, err: &DiscoveryError) {
         let _ = (provider, err);
     }
@@ -103,7 +107,7 @@ pub trait DiscoverySink {
 /// Drives a set of [`Discoverer`]s and merges their updates into per-scrape-job target sets.
 ///
 /// Mirrors Prometheus [`discovery.Manager`](https://github.com/prometheus/prometheus/blob/v0.315.1/discovery/manager.go#L170-L205)
-/// with two deliberate differences, both following from this crate taking no logging, metrics, or
+/// with two deliberate differences, both following from this crate taking no logging or
 /// task-spawning dependency:
 ///
 /// - Providers are registered up front with [`DiscoveryManager::add_provider`] instead of being
@@ -181,6 +185,8 @@ pub struct DiscoveryManager {
     /// `run`.
     pending: bool,
     update_interval: Duration,
+    #[cfg(feature = "metrics")]
+    metrics: Option<(DiscoveryMetrics, String)>,
 }
 
 impl Default for DiscoveryManager {
@@ -199,7 +205,18 @@ impl DiscoveryManager {
             staged: Vec::new(),
             pending: false,
             update_interval: DEFAULT_UPDATE_INTERVAL,
+            #[cfg(feature = "metrics")]
+            metrics: None,
         }
+    }
+
+    /// Records provider refreshes and target set updates in `metrics`, under the `name` label
+    /// `name`. Prometheus names its managers `scrape` and `notify`.
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: &DiscoveryMetrics, name: impl Into<String>) -> Self {
+        self.metrics = Some((metrics.clone(), name.into()));
+        self
     }
 
     /// Sets the longest delay between [`DiscoverySink::on_targets`] calls.
@@ -274,12 +291,28 @@ impl DiscoveryManager {
             staged,
             pending,
             update_interval,
+            #[cfg(feature = "metrics")]
+            metrics,
         } = self;
         let update_interval = *update_interval;
 
         if providers.is_empty() {
             return;
         }
+
+        #[cfg(feature = "metrics")]
+        let recorder = DiscoveryRecorder::new(
+            metrics.as_ref(),
+            providers.iter().map(|p| {
+                let config = p.subs.first().map_or("", String::as_str);
+                (p.discoverer.mechanism(), config)
+            }),
+            providers
+                .iter()
+                .flat_map(|p| p.subs.iter().map(String::as_str)),
+        );
+        #[cfg(not(feature = "metrics"))]
+        let recorder = DiscoveryRecorder::default();
 
         // A previous `run` cancelled while the sink was working left these behind.
         *pending |= apply_staged(targets, staged);
@@ -295,6 +328,7 @@ impl DiscoveryManager {
         // nothing sits in a local queue that returning or
         // cancelling `run` would discard, even though the discoverer has already advanced its
         // own state (`KubernetesPodDiscovery::last_sources`) to match.
+        let timed = recorder.enabled();
         let mut drivers: SelectAll<_> = providers
             .iter_mut()
             .enumerate()
@@ -309,10 +343,13 @@ impl DiscoveryManager {
                 let state = (idx, ticker, &mut provider.discoverer);
                 Box::pin(stream::unfold(
                     state,
-                    |(idx, mut ticker, discoverer)| async move {
+                    move |(idx, mut ticker, discoverer)| async move {
                         ticker.tick().await;
+                        // Read the clock only when metrics are recorded.
+                        let started = timed.then(Instant::now);
                         let pass = discoverer.refresh().await;
-                        Some(((idx, pass), (idx, ticker, discoverer)))
+                        let took = started.map_or(Duration::ZERO, |s| s.elapsed());
+                        Some(((idx, pass, took), (idx, ticker, discoverer)))
                     },
                 ))
             })
@@ -331,7 +368,8 @@ impl DiscoveryManager {
                 // until the send is due; one that finishes later goes out with the next send.
                 biased;
                 () = tokio::time::sleep_until(next_send) => true,
-                Some((idx, pass)) = drivers.next() => {
+                Some((idx, pass, took)) = drivers.next() => {
+                    recorder.pass(idx, took, pass.is_ok());
                     if let Some(groups) = take_groups(&names, sink, idx, pass) {
                         update_group(&mut targets[idx], groups);
                         *pending = true;
@@ -349,6 +387,7 @@ impl DiscoveryManager {
                 let mut restaged = false;
                 let flow = {
                     let merged = all_groups(&subs, targets);
+                    recorder.sent(&merged);
                     let send = sink.on_targets(&merged);
                     tokio::pin!(send);
                     loop {
@@ -361,7 +400,8 @@ impl DiscoveryManager {
                             // `Manager.sender` retries its non-blocking send each cycle.
                             // Staged rather than merged: `targets` stays borrowed until the call
                             // returns.
-                            Some((idx, pass)) = drivers.next() => {
+                            Some((idx, pass, took)) = drivers.next() => {
+                                recorder.pass(idx, took, pass.is_ok());
                                 if let Some(groups) = take_groups(&names, sink, idx, pass) {
                                     stage_groups(&mut staged[idx], &targets[idx], groups);
                                     restaged = true;
@@ -373,6 +413,9 @@ impl DiscoveryManager {
                 // Cleared only now that the sink has the target set, so a `run` cancelled
                 // during the call above sends it again on the next `run`.
                 *pending = restaged;
+                if restaged {
+                    recorder.delayed();
+                }
                 apply_staged(targets, staged);
                 if flow.is_break() {
                     return;
@@ -1121,6 +1164,10 @@ mod tests {
                 pass
             })
         }
+
+        fn mechanism(&self) -> &str {
+            "scripted"
+        }
     }
 
     /// Elapsed time of each entry in a [`Scripted::slow`] log, relative to `started`.
@@ -1649,6 +1696,10 @@ mod tests {
             // once passes time without giving control back to the runtime.
             let _ = tokio::time::advance(self.work).now_or_never();
             Box::pin(std::future::ready(Ok(vec![group("g", &["1"])])))
+        }
+
+        fn mechanism(&self) -> &str {
+            "blocking"
         }
     }
 
